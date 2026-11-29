@@ -1391,7 +1391,7 @@ fn sidebar(s: &State) -> El {
                 .on_press(|s| send_cmd(s, Cmd::Refresh)),
         );
 
-    let search = row().w_full().px(10.0).pb(8.0).child(
+    let search = row().w_full().px(10.0).pt(8.0).pb(8.0).child(
         text_input(&s.search, theme::BODY)
             .key("sidebar-search")
             .single_line()
