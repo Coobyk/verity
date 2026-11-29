@@ -28,7 +28,8 @@ sevenz-rust2 = "0.24"
 tempfile = "3"
 base64 = "0.22"
 tiny-skia.workspace = true
-verity-pfp = { path = "../verity-pfp" }
+resvg = { version = "0.45", default-features = false }
+verity-pfp = { git = "https://github.com/Coobyk/ballsmaker", rev = "53f4a6f36e21caa9eef88dd9615b80fa14c090b0" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

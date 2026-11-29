@@ -16,8 +16,10 @@ and any CLI implementing the Agent Client Protocol can be plugged in with
 - optional `/report` self-reflection posts written by the bots themselves
 - roster snapshots, backups, restores, and account transfer through
   encrypted setup keys
-- avatar generation, a web/WASM avatar demo, an Android TDLib client, a
-  native WinUI 3 Windows client, and a currently shelved GPUI desktop client
+- deterministic avatar generation through
+  [BallsMaker](https://github.com/Coobyk/ballsmaker), an Android TDLib client,
+  a native WinUI 3 Windows client, and a cross-platform Rune GPU-rendered
+  desktop client
 
 ## Quick start
 
@@ -199,11 +201,16 @@ companion/control API, but it is not required by the Android app.
 
 ## Other pieces
 
-- `web/` — browser demo for the deterministic avatar renderer
+- [BallsMaker](https://github.com/Coobyk/ballsmaker) — deterministic avatar
+  renderer, with a browser demo at <https://balls.coobyk.com>
 - `windows/` — native WinUI 3 Windows shell; see
   [windows/README.md](windows/README.md)
 - `crates/verity-winui-host` — Rust JSON-lines backend used by the WinUI shell
-- `crates/verity-gui` — shelved GPUI desktop client
+- `crates/verity-gui` — cross-platform Rune GPU-rendered desktop client with
+  Telegram onboarding, a three-step bot/harness setup wizard (harness
+  detection/install and DM bootstrap), Grok Bot-inspired dark styling with
+  BallsMaker avatars, math rendering, and headless `--snap`/`--tree`
+  verification
 - `crates/verity-math` — Typst/mitex LaTeX-to-PNG renderer, exposed to
   Android through JNI
 
@@ -212,8 +219,6 @@ companion/control API, but it is not required by the Android app.
 ```bash
 cargo fmt
 cargo test -p verity-core -p verity-cli -p verity-winui-host
-cargo test -p verity-pfp
-cargo check -p verity-pfp-wasm
 ```
 
 On Windows, `powershell -ExecutionPolicy Bypass -File windows\build.ps1`

@@ -14,6 +14,4 @@ verity-core = { path = "../verity-core" }
 verity-math = { path = "../verity-math" }
 grammers-session.workspace = true
 tokio.workspace = true
-anyhow.workspace = true
-tracing.workspace = true
-gpui = "0.2"
+rune = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc", features = ["tooling"] }

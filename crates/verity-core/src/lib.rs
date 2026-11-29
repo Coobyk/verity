@@ -17,12 +17,11 @@ pub mod error;
 pub mod harness;
 pub mod liveness;
 pub mod mtproto;
+pub mod pfp;
 pub mod rich;
 pub mod selfupdate;
 pub mod setupkey;
 pub mod store;
 pub mod supervisor;
-
-pub use verity_pfp as pfp;
 
 pub use error::{Error, Result};

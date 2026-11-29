@@ -329,7 +329,7 @@ async fn dm_peer(tg: &Tg, bot: &Bot) -> Result<grammers_session::defs::PeerRef> 
 /// Render a BallsMaker avatar for `bot`, save pfp-<name>.png next to
 /// the db, and upload it via the Bot API.
 pub(crate) async fn set_pfp(bot: &Bot, seed: u64, hue: Option<f64>) -> Result<()> {
-    let png = verity_core::pfp::render_opts(seed, 512, hue)?;
+    let png = verity_core::pfp::render_opts(seed, 512, hue).map_err(anyhow::Error::msg)?;
     let out = Config::db_path()?
         .parent()
         .unwrap_or_else(|| Path::new("."))

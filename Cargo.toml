@@ -3,18 +3,20 @@ resolver = "2"
 members = [
     "crates/verity-core",
     "crates/verity-cli",
-    "crates/verity-pfp",
-    "crates/verity-pfp-wasm",
     "crates/verity-gui",
     "crates/verity-winui-host",
     "crates/verity-math",
 ]
 
-# xattr 0.2.3 (via zed-async-tar → gpui) references libc::ENOATTR,
-# which newer libc removed on Linux (the real errno is ENODATA).
-# Vendored copy carries the one-line per-OS fix.
 [patch.crates-io]
-xattr = { path = "vendor/xattr-0.2.3" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8108128e004d2d9814efbe4990e24bddd60c93fc" }
 
 [workspace.package]
 version = "0.1.0"

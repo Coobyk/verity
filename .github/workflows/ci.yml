@@ -31,11 +31,9 @@ jobs:
       - name: Test core crates
         run: cargo test -p verity-core -p verity-cli -p verity-winui-host
 
-      - name: Test avatar renderer
-        run: cargo test -p verity-pfp
-
-      - name: Check WASM avatar crate
-        run: cargo check -p verity-pfp-wasm
+      - name: Test Rune desktop client
+        if: runner.os == 'Windows'
+        run: cargo test -p verity-gui
 
   winui:
     name: WinUI 3 Windows app

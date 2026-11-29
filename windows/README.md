@@ -1,8 +1,8 @@
 # Verity for Windows (WinUI 3)
 
 `windows/Verity.WinUI` is the native Windows desktop shell. It exists
-alongside `crates/verity-gui`, the cross-platform GPUI client; the GPUI
-client is still available and is not replaced by this project.
+alongside `crates/verity-gui`, the cross-platform Rune GPU-rendered client,
+rather than replacing it.
 
 The WinUI shell is deliberately thin. Telegram, configuration, session
 state, and the bot roster stay in Rust in `crates/verity-winui-host`. The
@@ -64,9 +64,12 @@ Implemented now: onboarding/login, bot DM sidebar, history, sending,
 reactions, periodic refresh, live update refresh, and basic rich text
 formatting (bold, italic, underline, strikethrough, code, accents, links,
 and concealed spoilers).
-The GPUI client still has richer presentation: interactive spoiler reveal and
-richer blockquote styling. WinUI renders LaTeX math as images too, though
-inline formulas are laid out as separate blocks rather than inline in text.
+The Rune client carries the broader cross-platform setup and presentation
+surface: Telegram onboarding, the three-step bot/harness wizard (including
+harness detection/install and DM bootstrap), Grok Bot-inspired dark styling
+with BallsMaker avatars, math rendering, and headless `--snap`/`--tree`
+verification. WinUI renders LaTeX math as images too, though inline formulas
+are laid out as separate blocks rather than inline in text.
 
 ## Protocol
 

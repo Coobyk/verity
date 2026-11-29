@@ -183,10 +183,17 @@ is especially important on Windows.
   directly. It does not need the bridge JSON API.
 - `crates/verity-core/src/api.rs` is an optional localhost/bearer-token
   JSON control API for companion tooling.
-- `web/` demonstrates the deterministic avatar renderer through WASM.
+- the deterministic avatar renderer lives in
+  [BallsMaker](https://github.com/Coobyk/ballsmaker), with a browser demo at
+  <https://balls.coobyk.com>.
 - `windows/Verity.WinUI` is the native WinUI 3 Windows shell. It owns only
   presentation and talks to `crates/verity-winui-host` over newline-delimited
   JSON; the host owns Telegram, sessions, configuration, and roster state.
-- `crates/verity-gui` is a shelved GPUI desktop client.
+- `crates/verity-gui` is the cross-platform Rune GPU-rendered desktop
+  client. It uses `verity-core` directly rather than the WinUI JSON-lines
+  host. Its interface covers Telegram onboarding, a three-step
+  bot/harness setup wizard with harness detection/install and DM bootstrap,
+  Grok Bot-inspired dark styling with BallsMaker avatars, and math rendering;
+  `--snap` and `--tree` run the UI headlessly for verification.
 - `crates/verity-math` renders LaTeX through Typst/mitex and exposes the
   renderer to Android through JNI.
