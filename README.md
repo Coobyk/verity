@@ -207,10 +207,11 @@ companion/control API, but it is not required by the Android app.
   [windows/README.md](windows/README.md)
 - `crates/verity-winui-host` — Rust JSON-lines backend used by the WinUI shell
 - `crates/verity-gui` — cross-platform Rune GPU-rendered desktop client with
-  Telegram onboarding, a three-step bot/harness setup wizard (harness
-  detection/install and DM bootstrap), Grok Bot-inspired dark styling with
-  BallsMaker avatars, math rendering, and headless `--snap`/`--tree`
-  verification
+  Telegram onboarding, a first-run wizard that sets up the main agent
+  (harness detection/install and DM bootstrap — further agents are created
+  by prompting that agent), Grok Bot-inspired dark styling with BallsMaker
+  avatars, file/photo attachments uploaded over MTProto, math rendering,
+  and headless `--snap`/`--tree` verification
 - `crates/verity-math` — Typst/mitex LaTeX-to-PNG renderer, exposed to
   Android through JNI
 

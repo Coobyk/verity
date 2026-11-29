@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// GUI app: no console window next to the window on Windows. Headless
+// `--snap`/`--tree` write files, so losing stdout there is fine.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod theme;
 mod ui;
@@ -19,6 +22,7 @@ fn app_spec() -> AppSpec<State> {
             ("wizard_source", scene_wizard_source),
             ("wizard_details", scene_wizard_details),
             ("chat", scene_chat),
+            ("chat_attach", scene_chat_attach),
         ],
         setup: Some(ui::setup_runtime),
         poll: Some(ui::poll),
@@ -28,6 +32,8 @@ fn app_spec() -> AppSpec<State> {
 }
 
 fn main() {
+    // Window, taskbar and Alt+Tab icon — before the first window opens.
+    let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec());
     let app = App::new(app_spec())
         .init(State::default)
         .settle_ready(Duration::from_secs(2), |s: &State| s.ready_for_capture());
@@ -254,6 +260,14 @@ fn scene_chat(s: &mut State) {
     s.sync_math = true;
 }
 
+fn scene_chat_attach(s: &mut State) {
+    scene_chat(s);
+    s.pending_files = vec![
+        std::path::PathBuf::from("C:/fixture/venue-map.pdf"),
+        std::path::PathBuf::from("C:/fixture/floorplan-final.png"),
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +362,38 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.state.sent_commands.contains(&"send"));
+        assert!(rt.state.composer.text.is_empty());
+    }
+
+    #[test]
+    fn composer_plus_attaches_files_and_send_uploads_them() {
+        let mut rt = runtime_with(scene_chat);
+        click(&mut rt, "composer-plus");
+        rt.frame(0.0);
+        rt.resolve_file_dialog_files(Some(vec![
+            std::path::PathBuf::from("C:/fixture/venue.pdf"),
+            std::path::PathBuf::from("C:/fixture/floorplan.png"),
+        ]))
+        .expect("file dialog answers");
+        rt.frame(0.0);
+        assert_eq!(rt.state.pending_files.len(), 2);
+        assert!(rt.presented("attach-0").is_some());
+
+        click(&mut rt, "attach-remove-0");
+        assert_eq!(rt.state.pending_files.len(), 1);
+
+        click(&mut rt, "composer");
+        rt.key(KeyEvent {
+            key: Key::Text("floor plan".into()),
+            mods: Mods::default(),
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.sent_commands.contains(&"send-files"));
+        assert!(rt.state.pending_files.is_empty());
         assert!(rt.state.composer.text.is_empty());
     }
 }

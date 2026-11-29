@@ -191,9 +191,11 @@ is especially important on Windows.
   JSON; the host owns Telegram, sessions, configuration, and roster state.
 - `crates/verity-gui` is the cross-platform Rune GPU-rendered desktop
   client. It uses `verity-core` directly rather than the WinUI JSON-lines
-  host. Its interface covers Telegram onboarding, a three-step
-  bot/harness setup wizard with harness detection/install and DM bootstrap,
-  Grok Bot-inspired dark styling with BallsMaker avatars, and math rendering;
+  host. Its interface covers Telegram onboarding, a first-run wizard that
+  sets up the main agent (harness detection/install and DM bootstrap —
+  further agents are created by prompting that agent), Grok Bot-inspired
+  dark styling with BallsMaker avatars, file/photo attachments uploaded
+  over MTProto, and math rendering;
   `--snap` and `--tree` run the UI headlessly for verification.
 - `crates/verity-math` renders LaTeX through Typst/mitex and exposes the
   renderer to Android through JNI.

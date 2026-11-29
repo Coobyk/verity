@@ -17,6 +17,20 @@ use verity_core::mtproto::{LoginCodeResult, Tg, TgEvent, TopicMessage};
 use verity_core::store::{Bot, Store};
 use verity_core::{Error, Result};
 
+/// CREATE_NO_WINDOW: console programs spawned by the GUI (installers,
+/// `cmd /c start` for links) must not pop a console window next to it.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Hide the console a console-subsystem child would otherwise allocate
+/// when its parent is a GUI process. No-op elsewhere.
+fn hide_console(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 const HISTORY: i32 = 100;
 
 type Emit = Arc<dyn Fn(Ev) + Send + Sync>;
@@ -79,6 +93,12 @@ pub enum Cmd {
     Poll,
     Select(Sel),
     Send(String),
+    /// Upload and post files into the open chat; the caption rides on the
+    /// first file, the rest go bare.
+    SendFiles {
+        paths: Vec<std::path::PathBuf>,
+        caption: String,
+    },
     React {
         msg_id: i32,
         emoji: String,
@@ -273,6 +293,7 @@ async fn install_harness(id: &str, emit: &Emit) {
         c.args(&args);
         c
     };
+    hide_console(&mut cmd);
     let mut child = match cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -756,6 +777,52 @@ async fn handle_cmd(cmd: Cmd, tg: &Tg, dms: &mut Vec<Dm>, selected: &mut Option<
                 Err(e) => status(emit, format!("history: {e}")),
             }
         }
+        Cmd::SendFiles { paths, caption } => {
+            let Some(sel) = *selected else {
+                status(emit, "nothing selected");
+                return;
+            };
+            let peer = match sel {
+                Sel::Dm(user_id) => dms
+                    .iter()
+                    .find(|d| d.user_id == user_id)
+                    .and_then(|d| d.peer),
+            };
+            let Some(peer) = peer else {
+                status(emit, "no 1:1 chat to send into");
+                return;
+            };
+            let total = paths.len();
+            let mut failed = false;
+            for (i, path) in paths.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                status(emit, format!("uploading {name} ({} of {total})…", i + 1));
+                // Big files on slow links need a wide budget; the upload
+                // is several sequential part RPCs.
+                let caption = if i == 0 { caption.as_str() } else { "" };
+                let sent = rpc_within(
+                    "upload",
+                    Duration::from_secs(600),
+                    tg.send_file(peer, path, caption),
+                )
+                .await;
+                if let Err(e) = sent {
+                    status(emit, format!("upload {name}: {e}"));
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed {
+                status(emit, "");
+            }
+            match fetch_view(tg, dms, sel).await {
+                Ok(messages) => emit.as_ref()(Ev::Messages { sel, messages }),
+                Err(e) => status(emit, format!("history: {e}")),
+            }
+        }
         Cmd::React {
             msg_id,
             emoji,
@@ -1036,9 +1103,14 @@ pub fn hhmm(unix: i64) -> String {
 /// Open `url` in the platform browser, ignoring launch errors.
 pub fn open_url(url: &str) {
     let result = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
     } else {

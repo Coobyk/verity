@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::{
-    auto_grow, col, el, rich, row, spacer, text, text_input, Cursor, Cx, El, Image, ImageCache,
-    Key, KeyEvent, Link, ScrollSpec, Span, TextEdit, Tx, Waker,
+    auto_grow, col, el, rich, row, text, text_input, Cursor, Cx, El, Image, ImageCache, Key,
+    KeyEvent, Link, ScrollSpec, Span, TextEdit, Tx, Waker,
 };
 use tokio::sync::mpsc;
 use verity_core::mtproto::{split_math, Blk, FmtKind, FmtSpan, TopicMessage};
@@ -360,6 +360,7 @@ pub struct State {
     pub snapshot_received: bool,
     pub status: String,
     pub composer: TextEdit,
+    pub pending_files: Vec<std::path::PathBuf>,
     pub search: TextEdit,
     pub login_api_id: TextEdit,
     pub login_api_hash: TextEdit,
@@ -389,6 +390,7 @@ impl Default for State {
             snapshot_received: false,
             status: String::new(),
             composer: TextEdit::default(),
+            pending_files: Vec::new(),
             search: TextEdit::default(),
             login_api_id: TextEdit::default(),
             login_api_hash: TextEdit::default().secure(),
@@ -423,6 +425,7 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::Poll => "poll",
         Cmd::Select(_) => "select",
         Cmd::Send(_) => "send",
+        Cmd::SendFiles { .. } => "send-files",
         Cmd::React { .. } => "react",
         Cmd::CreateBot { .. } => "create-bot",
         Cmd::RegisterBot { .. } => "register-bot",
@@ -1344,54 +1347,7 @@ fn select_dm(s: &mut State, user_id: i64) {
 }
 
 fn sidebar(s: &State) -> El {
-    let header = row()
-        .key("sidebar-header")
-        .w_full()
-        .h(52.0)
-        .px(14.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], c!(theme::HAIRLINE))
-        .child(
-            text("Agents")
-                .font(theme::LABEL)
-                .color(c!(theme::TEXT_MUTED)),
-        )
-        .child(spacer())
-        .child(
-            el().key("add-bot")
-                .role("button")
-                .label("Add bot")
-                .size(30.0, 30.0)
-                .radius(15.0)
-                .center()
-                .fill(c!(theme::BG_SURFACE))
-                .hover_fill(c!(theme::BG_SURFACE_HOVER))
-                .border(1.0, c!(theme::HAIRLINE))
-                .cursor(Cursor::Pointer)
-                .child(text("+").font(theme::TITLE).color(c!(theme::TEXT_PRIMARY)))
-                .on_press(open_wizard),
-        )
-        .child(el().w(6.0))
-        .child(
-            el().key("refresh")
-                .role("button")
-                .label("Refresh")
-                .size(30.0, 30.0)
-                .radius(15.0)
-                .center()
-                .fill(c!(theme::BG_SURFACE))
-                .hover_fill(c!(theme::BG_SURFACE_HOVER))
-                .border(1.0, c!(theme::HAIRLINE))
-                .cursor(Cursor::Pointer)
-                .child(
-                    text("⟳")
-                        .font(theme::BODY_MEDIUM)
-                        .color(c!(theme::TEXT_PRIMARY)),
-                )
-                .on_press(|s| send_cmd(s, Cmd::Refresh)),
-        );
-
-    let search = row().w_full().px(10.0).pt(8.0).pb(8.0).child(
+    let search = row().w_full().px(10.0).pt(10.0).pb(8.0).child(
         text_input(&s.search, theme::BODY)
             .key("sidebar-search")
             .single_line()
@@ -1431,29 +1387,18 @@ fn sidebar(s: &State) -> El {
         let label = dm.label.trim_start_matches('@').to_string();
         let mut row_content = row()
             .w_full()
-            .h(54.0)
+            .h(46.0)
             .px(8.0)
             .gap(10.0)
             .center_y()
-            .child(avatar(s, &dm.label, 38.0))
+            .child(avatar(s, &dm.label, 32.0))
             .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(label)
-                            .font(theme::BODY_MEDIUM)
-                            .color(c!(theme::TEXT_PRIMARY))
-                            .truncate(),
-                    )
-                    .child(
-                        text(if dm.available { "agent" } else { "offline" })
-                            .font(theme::SMALL)
-                            .color(c!(theme::TEXT_MUTED))
-                            .truncate(),
-                    ),
+                col().grow(1.0).shrink().min_w(0.0).child(
+                    text(label)
+                        .font(theme::BODY_MEDIUM)
+                        .color(c!(theme::TEXT_PRIMARY))
+                        .truncate(),
+                ),
             );
         if !dm.available {
             row_content =
@@ -1480,23 +1425,40 @@ fn sidebar(s: &State) -> El {
         );
     }
     if shown == 0 {
-        list = list.child(
-            col()
-                .w_full()
-                .center()
-                .py(28.0)
-                .gap(4.0)
+        let mut empty = col().w_full().center().py(28.0).gap(4.0);
+        if s.dms.is_empty() {
+            empty = empty
                 .child(
-                    text("No agents")
+                    text("No agents yet")
                         .font(theme::BODY_MEDIUM)
                         .color(c!(theme::TEXT_PRIMARY)),
                 )
                 .child(
-                    text("Adjust the search or add a bot.")
+                    text("Your main agent creates more agents — ask it.")
                         .font(theme::SMALL)
                         .color(c!(theme::TEXT_MUTED)),
-                ),
-        );
+                )
+                .child(el().h(6.0))
+                .child(primary_button(
+                    "setup-main-agent",
+                    "Set up main agent",
+                    false,
+                    open_wizard,
+                ));
+        } else {
+            empty = empty
+                .child(
+                    text("No matches")
+                        .font(theme::BODY_MEDIUM)
+                        .color(c!(theme::TEXT_PRIMARY)),
+                )
+                .child(
+                    text("Adjust the search.")
+                        .font(theme::SMALL)
+                        .color(c!(theme::TEXT_MUTED)),
+                );
+        }
+        list = list.child(empty);
     }
 
     col()
@@ -1505,7 +1467,6 @@ fn sidebar(s: &State) -> El {
         .h_full()
         .fill(c!(theme::BG_CANVAS))
         .border_sides([0.0, 1.0, 0.0, 0.0], c!(theme::HAIRLINE))
-        .child(header)
         .child(search)
         .child(list)
 }
@@ -1786,13 +1747,16 @@ impl JustifyEndIf for El {
 }
 
 fn composer_view(s: &State) -> El {
-    let placeholder = s
-        .selected
-        .and_then(|sel| match sel {
-            Sel::Dm(user_id) => s.dms.iter().find(|dm| dm.user_id == user_id),
-        })
-        .map(|dm| format!("Message {}", dm.label.trim_start_matches('@')))
-        .unwrap_or_else(|| "Message".into());
+    let placeholder = if s.pending_files.is_empty() {
+        s.selected
+            .and_then(|sel| match sel {
+                Sel::Dm(user_id) => s.dms.iter().find(|dm| dm.user_id == user_id),
+            })
+            .map(|dm| format!("Message {}", dm.label.trim_start_matches('@')))
+            .unwrap_or_else(|| "Message".into())
+    } else {
+        "Add a caption…".into()
+    };
     let input = text_input(&s.composer, theme::BODY)
         .key("composer")
         .label("Message")
@@ -1805,66 +1769,140 @@ fn composer_view(s: &State) -> El {
         .on_submit(|s, _| send_composer(s));
     let input = auto_grow(input, 1, 4).grow(1.0).shrink().min_w(0.0);
 
+    let capsule = row()
+        .key("composer-capsule")
+        .w_full()
+        .min_h(48.0)
+        .px(7.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(24.0)
+        .continuous_corners()
+        .fill(c!(theme::BG_COMPOSER))
+        .border(1.0, c!(theme::HAIRLINE))
+        .child(
+            el().key("composer-plus")
+                .role("button")
+                .label("Attach files")
+                .size(32.0, 32.0)
+                .radius(16.0)
+                .center()
+                .fill(c!(theme::BG_RAISED))
+                .hover_fill(c!(theme::BG_SURFACE_HOVER))
+                .cursor(Cursor::Pointer)
+                .child(text("+").font(theme::TITLE).color(c!(theme::TEXT_PRIMARY)))
+                .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: "Attach files".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |s: &mut State, result, _| match result {
+                        Ok(Some(paths)) => s.pending_files.extend(paths),
+                        Ok(None) => {}
+                        Err(e) => s.status = format!("file picker: {e}"),
+                    });
+                }),
+        )
+        .child(input)
+        .child(
+            el().key("send-button")
+                .role("button")
+                .label("Send")
+                .size(34.0, 34.0)
+                .radius(17.0)
+                .center()
+                .fill(c!(theme::ACTION_LIGHT))
+                .hover_fill(c!(theme::ACTION_LIGHT_HOVER))
+                .press_fill(c!(theme::ACTION_LIGHT_PRESS))
+                .cursor(Cursor::Pointer)
+                .child(
+                    text("↑")
+                        .font(theme::BODY_MEDIUM)
+                        .color(c!(theme::TEXT_INVERSE)),
+                )
+                .on_press(send_composer),
+        );
+
     row()
         .key("composer-row")
         .w_full()
         .px(18.0)
         .py(10.0)
         .center_y()
-        .child(
+        .child(capsule)
+}
+
+fn attachment_tray(s: &State) -> Option<El> {
+    if s.pending_files.is_empty() {
+        return None;
+    }
+    let mut tray = row()
+        .key("attach-tray")
+        .w_full()
+        .h(30.0)
+        .px(20.0)
+        .pb(2.0)
+        .gap(6.0)
+        .center_y();
+    for (i, path) in s.pending_files.iter().enumerate() {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        tray = tray.child(
             row()
-                .key("composer-capsule")
-                .w_full()
-                .min_h(48.0)
-                .px(7.0)
-                .py(6.0)
+                .key(format!("attach-{i}"))
+                .h(26.0)
+                .px(9.0)
                 .gap(6.0)
                 .center_y()
-                .radius(24.0)
-                .continuous_corners()
-                .fill(c!(theme::BG_COMPOSER))
+                .radius(13.0)
+                .fill(c!(theme::BG_SURFACE))
                 .border(1.0, c!(theme::HAIRLINE))
                 .child(
-                    el().key("composer-plus")
+                    text(name)
+                        .font(theme::SMALL)
+                        .color(c!(theme::TEXT_PRIMARY))
+                        .truncate(),
+                )
+                .child(
+                    el().key(format!("attach-remove-{i}"))
                         .role("button")
-                        .label("Add bot")
-                        .size(32.0, 32.0)
-                        .radius(16.0)
+                        .label("Remove attachment")
+                        .size(16.0, 16.0)
+                        .radius(8.0)
                         .center()
-                        .fill(c!(theme::BG_RAISED))
                         .hover_fill(c!(theme::BG_SURFACE_HOVER))
                         .cursor(Cursor::Pointer)
-                        .child(text("+").font(theme::TITLE).color(c!(theme::TEXT_PRIMARY)))
-                        .on_press(open_wizard),
-                )
-                .child(input)
-                .child(
-                    el().key("send-button")
-                        .role("button")
-                        .label("Send")
-                        .size(34.0, 34.0)
-                        .radius(17.0)
-                        .center()
-                        .fill(c!(theme::ACTION_LIGHT))
-                        .hover_fill(c!(theme::ACTION_LIGHT_HOVER))
-                        .press_fill(c!(theme::ACTION_LIGHT_PRESS))
-                        .cursor(Cursor::Pointer)
-                        .child(
-                            text("↑")
-                                .font(theme::BODY_MEDIUM)
-                                .color(c!(theme::TEXT_INVERSE)),
-                        )
-                        .on_press(send_composer),
+                        .child(text("✕").font(theme::SMALL).color(c!(theme::TEXT_MUTED)))
+                        .on_press(move |s: &mut State| {
+                            if i < s.pending_files.len() {
+                                s.pending_files.remove(i);
+                            }
+                        }),
                 ),
-        )
+        );
+    }
+    Some(tray)
 }
 
 fn send_composer(s: &mut State) {
     let message = s.composer.text.trim().to_string();
-    if message.is_empty() {
+    if !s.pending_files.is_empty() {
+        let paths = std::mem::take(&mut s.pending_files);
+        send_cmd(
+            s,
+            Cmd::SendFiles {
+                paths,
+                caption: message,
+            },
+        );
+    } else if !message.is_empty() {
+        send_cmd(s, Cmd::Send(message));
+    } else {
         return;
     }
-    send_cmd(s, Cmd::Send(message));
     s.composer.text.clear();
     s.composer.sync_invariants();
 }
@@ -1950,8 +1988,11 @@ fn chat_view(s: &State) -> El {
         .h_full()
         .fill(c!(theme::BG_CANVAS))
         .child(header)
-        .child(messages)
-        .child(composer_view(s));
+        .child(messages);
+    if let Some(tray) = attachment_tray(s) {
+        main = main.child(tray);
+    }
+    main = main.child(composer_view(s));
     if !s.status.is_empty() {
         main = main.child(
             row()
