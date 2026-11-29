@@ -1226,6 +1226,8 @@ fn fast_model() -> Option<String> {
 /// cheap model.
 fn quick_prompt(text: &str) -> bool {
     let t = text.trim();
+    // file paths, incl. the attachment note
+    let has_path = t.contains('/');
     if t.is_empty()
         || t.chars().count() > 120
         || t.contains('\n')
@@ -1234,19 +1236,64 @@ fn quick_prompt(text: &str) -> bool {
         || t.contains("```")
         || t.contains("http")
         || t.contains("www.")
-        || t.contains('/') // file paths, incl. the attachment note
+        || has_path
     {
         return false;
     }
     let lower = t.to_lowercase();
     // Vocabulary that implies tools, files, git, or state changes.
     const HARD: &[&str] = &[
-        "build", "fix", "implement", "port", "refactor", "deploy", "debug", "commit", "push",
-        "merge", "review", "compile", "install", "remember", "backup", "restart", "shutdown",
-        "spawn", "tell ", "send", "snap", "test", " pr", "git", "code", "write", "creat",
-        "delete", "check", "look", "search", "find", "read", "open", "run ", "update",
-        "upgrade", "edit", "change", "make ", "do it", "try", "add ", "remove", "show",
-        "list", "download", "upload", "fetch", "clone", "pull",
+        "build",
+        "fix",
+        "implement",
+        "port",
+        "refactor",
+        "deploy",
+        "debug",
+        "commit",
+        "push",
+        "merge",
+        "review",
+        "compile",
+        "install",
+        "remember",
+        "backup",
+        "restart",
+        "shutdown",
+        "spawn",
+        "tell ",
+        "send",
+        "snap",
+        "test",
+        " pr",
+        "git",
+        "code",
+        "write",
+        "creat",
+        "delete",
+        "check",
+        "look",
+        "search",
+        "find",
+        "read",
+        "open",
+        "run ",
+        "update",
+        "upgrade",
+        "edit",
+        "change",
+        "make ",
+        "do it",
+        "try",
+        "add ",
+        "remove",
+        "show",
+        "list",
+        "download",
+        "upload",
+        "fetch",
+        "clone",
+        "pull",
     ];
     !HARD.iter().any(|k| lower.contains(k))
 }
