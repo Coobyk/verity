@@ -1,5 +1,5 @@
 //! The quiet-bot loop. Each registered bot long-polls its own Bot API
-//! updates; a work-lane DM from the owner gets: 👀 once started →
+//! updates; a work-lane DM from the owner gets: 🕒 while queued → 👀 →
 //! typing → work → ✅ → rich replies (split at the 32k cap). Fast-lane
 //! chitchat skips reactions entirely. No tool-call spam.
 //! Bots live purely in 1:1 chats — only the owner's DM is answered;
@@ -65,7 +65,7 @@ const MAX_HELPERS: usize = 3;
 const PROGRESS_AFTER: Duration = Duration::from_secs(12);
 const PROGRESS_TICK: Duration = Duration::from_secs(20);
 /// How many agent turns may run at once per bot; extra messages queue on
-/// the semaphore without a reaction. `VERITY_MAX_TURNS` overrides.
+/// the semaphore (work turns are marked 🕒 while they wait). `VERITY_MAX_TURNS` overrides.
 fn max_turns() -> usize {
     std::env::var("VERITY_MAX_TURNS")
         .ok()
@@ -491,9 +491,18 @@ async fn handle_message(
     if let Err(e) = db_call(&env.db, move |s| s.kv_set(&pkey, &pval)).await {
         warn!(bot = %bot.name, error = %e, "pending turn write failed");
     }
-    // No queued reaction: sqlite is the acknowledgement, and `handle_turn`
-    // marks 👀 only once the turn actually starts.
-    let _permit = sem.acquire().await.ok();
+    // Work waiting for a free lane wears 🕒; `handle_turn` swaps it to 👀
+    // once the turn actually starts. A lane that is already free skips the
+    // clock flash entirely.
+    let _permit = match sem.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            if !fast_lane {
+                let _ = api.set_reaction(chat_id, msg.message_id, "🕒").await;
+            }
+            sem.acquire_owned().await.ok()
+        }
+    };
     if let Err(e) = handle_turn(api, bot, env, chat_id, msg.message_id, &text).await {
         warn!(bot = %bot.name, error = %e, "turn failed");
         if !fast_lane {
@@ -1953,10 +1962,10 @@ mod tests {
         assert_eq!(pending, vec![(42, Some(4242), "queued hello".into())]);
     }
 
-    /// Queued work is recorded in sqlite but stays reaction-free until the
-    /// turn actually starts — no clock pill just for waiting in line.
+    /// Queued work is recorded in sqlite and wears 🕒 until a lane opens;
+    /// `handle_turn` replaces it with 👀 when the turn actually starts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn queued_work_turn_is_reaction_free_until_started() {
+    async fn queued_work_turn_wears_clock_until_started() {
         let _env_guard = ENV_LOCK.lock().await;
         let _fast_model = EnvOverride::set("VERITY_FAST_MODEL", "test-fast-model");
         let mock = mock_api().await;
@@ -1999,16 +2008,28 @@ mod tests {
         })
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !mock
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(m, _)| m == "setMessageReaction"),
-            "queued work should not wear a reaction before it starts"
-        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let clocked = mock.calls.lock().unwrap().iter().any(|(m, b)| {
+                    m == "setMessageReaction" && b["reaction"][0]["emoji"].as_str() == Some("🕒")
+                });
+                if clocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reactions: Vec<String> = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "setMessageReaction")
+            .filter_map(|(_, b)| b["reaction"][0]["emoji"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(reactions, ["🕒"], "queued work should wear only 🕒");
         assert!(!task.is_finished());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
