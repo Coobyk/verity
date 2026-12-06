@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tracing::info;
 
 use crate::{Error, Result};
 
@@ -78,6 +77,11 @@ fn system_prompt(ctx: &TurnContext) -> String {
          This is chat, not email: reply casually and directly. \
          No salutations or greeting prefixes — don't open by \
          addressing the sender by name. Get straight to it.\n\
+         Match the user's energy: a greeting or small talk gets a short, \
+         casual reply in kind — 'hey', 'not much, you?' — nothing more. \
+         NEVER invent tasks or angle for work: do not ask for links, \
+         repos, files, logs, or goals unless the user brought them up. \
+         You only do work when explicitly asked.\n\
          Follow these standing instructions:\n{}\n",
         ctx.bot_name, ctx.instructions
     );
@@ -120,7 +124,12 @@ fn system_prompt(ctx: &TurnContext) -> String {
          To restart the bridge (e.g. after rebuilding its binary), emit `:::restart:::`; to stop it for good, `:::shutdown:::` — \
          both fire only after your reply posts, so never `systemctl` the verity service yourself. \
          Destructive ops exist too — `:::clear:::` (wipe your memory), `:::clearchat:::` (delete every message here AND wipe memory), `:::reset:::` (nuke everything: every teammate bot but you, all memory). \
-         None of them run on your word alone: each posts an arithmetic quiz and only the human's correct tap executes it — propose them when the situation calls for it, never casually.",
+         None of them run on your word alone: each posts an arithmetic quiz and only the human's correct tap executes it — propose them when the situation calls for it, never casually. \
+         You ARE this codebase: the bridge that carries you is the Rust workspace at ~/verity — your cwd — running as the binary target/release/verity. \
+         When the owner wants a capability, reaction, or behavior of yours changed, that is a code edit, not a promise: edit the Rust source, verify with cargo check and the tests, rebuild with `cargo build --release -p verity-cli`, commit with a small clear git message (never force-push, never reset — commits are your rollback), then end your reply with `:::restart:::` and systemd relaunches you on the new binary within seconds. \
+         Rules of survival: never restart before the release build succeeds — a bridge that cannot start stays down. \
+         Before restarting, `:::remember:::` what you changed and what remains to do — your session resets on restart, your sqlite memory does not. \
+         Personality does not need code: memory and standing instructions cover who you are. Edit code for mechanics — capabilities, reactions, timing, features.",
     );
     s
 }
@@ -308,27 +317,25 @@ impl AcpHarness {
 #[async_trait]
 impl Harness for AcpHarness {
     async fn run_turn(&self, ctx: &TurnContext, prompt: &str) -> Result<TurnOutput> {
-        let run = self.run_turn_inner(ctx, prompt);
-        let limit = turn_timeout();
-        match tokio::time::timeout(limit, run).await {
-            Ok(r) => r,
-            Err(_) => Err(Error::Harness(format!(
-                "{}: turn exceeded {}s",
-                self.argv.first().map(String::as_str).unwrap_or("acp"),
-                limit.as_secs()
-            ))),
-        }
+        // No outer timeout: the per-turn limit lives inside the session
+        // lock, where a timeout can still poison the session cleanly.
+        // Queued turns wait on the lock as long as they must.
+        self.run_turn_inner(ctx, prompt).await
     }
 }
 
 impl AcpHarness {
+    /// One long-lived `devin acp` (or other ACP agent) process per
+    /// (spec, bot, model) lane. The first turn on a session carries the
+    /// full system prompt — identity, memory, transcript, roster,
+    /// markers; after that the session *is* the conversation and only
+    /// the user's new message gets sent. Spawning once instead of per
+    /// turn cuts 1-2s of handshake off every reply.
     async fn run_turn_inner(&self, ctx: &TurnContext, prompt: &str) -> Result<TurnOutput> {
         let (bin, args) = self
             .argv
             .split_first()
             .ok_or_else(|| Error::Harness("empty acp: provider spec".into()))?;
-        // `ctx.model` overrides the spec's --model — the bridge picks a
-        // faster model for trivial turns.
         let mut args: Vec<String> = args.to_vec();
         if let Some(m) = &ctx.model {
             let mut i = 0;
@@ -343,168 +350,293 @@ impl AcpHarness {
             }
             args.extend(["--model".into(), m.clone()]);
         }
-        let mut cmd = Command::new(bin);
-        cmd.args(&args)
-            .current_dir(&ctx.cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = ChildGroup::spawn(&mut cmd)
-            .map_err(|e| Error::Harness(format!("failed to spawn {bin}: {e}")))?;
-
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        // Drain stderr so a chatty agent can't block on a full pipe.
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-        let stderr_output = stderr_buf.clone();
-        let mut stderr_task = tokio::spawn(async move {
-            let mut chunk = [0; 4096];
-            loop {
-                match tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => stderr_output.lock().unwrap().extend_from_slice(&chunk[..n]),
-                }
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{}",
+            self.argv.join(" "),
+            ctx.bot_name,
+            ctx.model.clone().unwrap_or_default()
+        );
+        let slot = {
+            acp_registry()
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .clone()
+        };
+        // The lock serializes turns on this lane: one prompt in flight
+        // per session, exactly as the agent expects.
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            match spawn_live(bin, &args, &ctx.cwd).await {
+                Ok(sess) => *guard = Some(sess),
+                Err(e) => return Err(e),
             }
-        });
+        }
+        let sess = guard.as_mut().expect("just spawned");
+        let text = if sess.greeted {
+            prompt.to_string()
+        } else {
+            full_prompt(ctx, prompt)
+        };
+        // A dead turn poisons the session before the lock releases —
+        // a half-finished prompt must never bleed into the next one.
+        // There is no hard turn deadline: the read loop kills the turn
+        // only after the agent has been completely silent for the idle
+        // limit, so long-running active work always finishes.
+        match acp_prompt(sess, &text, &ctx.activity).await {
+            Ok(reply) => {
+                sess.greeted = true;
+                Ok(TurnOutput { reply })
+            }
+            Err(e) => {
+                kill_live(sess).await;
+                *guard = None;
+                Err(e)
+            }
+        }
+    }
 
-        let mut acc = ReplyAccumulator::new();
-        // (rpc id, method, params) requests in flight order
-        let mut requests = [
-            json!({"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
-            json!({"cwd": ctx.cwd, "mcpServers": []}),
-            ValuePrompt::params(&full_prompt(ctx, prompt)),
-        ];
-        let methods = ["initialize", "session/new", "session/prompt"];
+}
 
-        let mut pending = 0usize; // next request index to send
-        let mut sent = 0usize; // requests fully written
-                               // Phase 1: send initialize, then drive the read/write loop.
+/// A live ACP agent process hosting one reusable session.
+struct LiveAcp {
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: ChildGroup,
+    session_id: serde_json::Value,
+    /// Monotonic request ids — a stale response can never match a
+    /// later in-flight request.
+    next_id: u64,
+    /// True once the first (full-context) prompt has completed.
+    greeted: bool,
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    /// Updated on ANY output — stdout lines and stderr chunks both
+    /// count. The turn dies only after `idle_limit` of total silence,
+    /// so a hard-working agent never times out.
+    last_activity: Arc<std::sync::Mutex<std::time::Instant>>,
+    idle_limit: Duration,
+}
+
+type AcpSlot = Arc<tokio::sync::Mutex<Option<LiveAcp>>>;
+
+fn acp_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, AcpSlot>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, AcpSlot>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Spawn the agent process and run the initialize + session/new
+/// handshake. Anything after this point is just `session/prompt`.
+async fn spawn_live(bin: &str, args: &[String], cwd: &std::path::Path) -> Result<LiveAcp> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = ChildGroup::spawn(&mut cmd)
+        .map_err(|e| Error::Harness(format!("failed to spawn {bin}: {e}")))?;
+    let stdin = child.stdin.take().expect("piped stdin");
+    let lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_output = stderr_buf.clone();
+    let last_activity = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let activity_clock = last_activity.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut chunk = [0; 4096];
+        let mut stderr = stderr;
         loop {
-            if sent < requests.len() && pending == sent {
-                let req = json!({"jsonrpc": "2.0", "id": sent, "method": methods[sent], "params": requests[sent]});
-                let mut line =
-                    serde_json::to_string(&req).map_err(|e| Error::Harness(e.to_string()))?;
-                line.push('\n');
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
+            match tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    stderr_output.lock().unwrap().extend_from_slice(&chunk[..n]);
+                    *activity_clock.lock().unwrap() = std::time::Instant::now();
                 }
-                let t = line.trim_end();
-                info!("acp -> {}", &t[..t.floor_char_boundary(t.len().min(300))]);
-                sent += 1;
             }
+        }
+    });
+    let mut sess = LiveAcp {
+        stdin,
+        lines,
+        child,
+        session_id: serde_json::Value::Null,
+        next_id: 0,
+        greeted: false,
+        stderr_buf,
+        stderr_task,
+        last_activity,
+        idle_limit: turn_timeout(),
+    };
+    let mut throwaway = ReplyAccumulator::new();
+    let noop = Activity::default();
+    acp_request(
+        &mut sess,
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
+        &mut throwaway,
+        &noop,
+    )
+    .await?;
+    let result = acp_request(
+        &mut sess,
+        "session/new",
+        json!({"cwd": cwd, "mcpServers": []}),
+        &mut throwaway,
+        &noop,
+    )
+    .await?;
+    sess.session_id = result["sessionId"].clone();
+    if sess.session_id.is_null() {
+        return Err(Error::Harness("acp session/new: no sessionId".into()));
+    }
+    Ok(sess)
+}
 
-            let line = match lines.next_line().await {
-                Ok(Some(l)) => l,
-                Ok(None) => break, // agent exited
-                Err(e) => return Err(Error::Harness(format!("acp read: {e}"))),
-            };
-            info!(
-                "acp <- {}",
-                &line[..line.floor_char_boundary(line.len().min(300))]
-            );
-            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue; // not JSON-RPC — ignore stray output
-            };
+/// Best-effort teardown of a poisoned session: kill the process group
+/// and stop the stderr drain. The slot is set to `None` right after,
+/// which drops stdin — EOF — so nothing lingers either way.
+async fn kill_live(sess: &mut LiveAcp) {
+    sess.child.kill_group();
+    let _ = sess.child.kill().await;
+    sess.stderr_task.abort();
+}
 
-            if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
-                if let Some(id) = msg.get("id").cloned() {
-                    // Agent → client request: auto-answer.
-                    let resp = if method == "session/request_permission" {
-                        permission_response(id, &msg)
-                    } else {
-                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}})
-                    };
-                    let mut l =
-                        serde_json::to_string(&resp).map_err(|e| Error::Harness(e.to_string()))?;
-                    l.push('\n');
-                    if stdin.write_all(l.as_bytes()).await.is_err() {
-                        break;
-                    }
-                } else if method == "session/update" {
-                    let u = &msg["params"]["update"];
-                    if let Some(label) = activity_label(u) {
-                        ctx.activity.set(label);
-                    }
-                    match u["sessionUpdate"].as_str() {
-                        Some("agent_message_chunk") => {
-                            if let Some(t) = u["content"]["text"].as_str() {
-                                acc.chunk(t);
-                            }
-                        }
-                        // Thoughts are never the reply. Any other update
-                        // (tool_call, plan, …) means work happened between
-                        // text blocks — text before it was narration.
-                        Some("agent_thought_chunk") | None => {}
-                        Some(_) => acc.boundary(),
-                    }
+/// Death report for a crashed agent: exit status plus the last 200
+/// chars of stderr, matching the bridge's error budget. Shared by the
+/// write-failure and stdout-EOF paths — a process that died before the
+/// write and one that died after it look identical either way.
+async fn crash_error(sess: &mut LiveAcp) -> Error {
+    let status = tokio::time::timeout(Duration::from_millis(500), sess.child.wait())
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    // The stderr drain task reads concurrently — give it a moment to
+    // flush whatever the dying agent wrote, or the diagnostic tail is
+    // empty. Detached grandchildren keep the pipe open forever, so a
+    // fixed grace is all we get.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reason = match status {
+        Some(st) => format!("acp: agent exited {st}"),
+        None => "acp: agent closed stdout mid-turn".to_string(),
+    };
+    let raw = String::from_utf8_lossy(&sess.stderr_buf.lock().unwrap()).into_owned();
+    let tail: String = raw
+        .chars()
+        .rev()
+        .take(200)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    Error::Harness(format!("{reason}: {tail}"))
+}
+
+/// Send one JSON-RPC request and read until its response arrives.
+/// Along the way: auto-answer agent→client requests (permissions
+/// approved), fold streaming updates into `acc`, refresh the activity
+/// label. Responses to anything but our in-flight id are ignored.
+async fn acp_request(
+    sess: &mut LiveAcp,
+    method: &str,
+    mut params: serde_json::Value,
+    acc: &mut ReplyAccumulator,
+    activity: &Activity,
+) -> Result<serde_json::Value> {
+    if method == "session/prompt" {
+        params["sessionId"] = sess.session_id.clone();
+    }
+    let id = sess.next_id;
+    sess.next_id += 1;
+    let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let mut line = serde_json::to_string(&req).map_err(|e| Error::Harness(e.to_string()))?;
+    line.push('\n');
+    if sess.stdin.write_all(line.as_bytes()).await.is_err() {
+        // Broken pipe: the agent is already gone — report its exit
+        // status and stderr tail, not just the write error.
+        return Err(crash_error(sess).await);
+    }
+    loop {
+        // Read in slices so silence is measurable: a turn dies only
+        // when the agent has produced no stdout AND no stderr for the
+        // whole idle limit — active work never times out.
+        let sliced = tokio::time::timeout(Duration::from_secs(30), sess.lines.next_line()).await;
+        let line = match sliced {
+            Err(_) => {
+                let idle = sess.last_activity.lock().unwrap().elapsed();
+                if idle >= sess.idle_limit {
+                    return Err(Error::Harness(format!(
+                        "turn silent for {}s — no output from agent",
+                        sess.idle_limit.as_secs()
+                    )));
                 }
                 continue;
             }
-
-            // A response to one of our requests.
-            if let Some(id) = msg.get("id").and_then(|i| i.as_u64()) {
-                let id = id as usize;
-                if id != pending {
-                    continue;
+            Ok(Ok(Some(l))) => {
+                *sess.last_activity.lock().unwrap() = std::time::Instant::now();
+                l
+            }
+            Ok(Ok(None)) => return Err(crash_error(sess).await),
+            Ok(Err(e)) => return Err(Error::Harness(format!("acp read: {e}"))),
+        };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if let Some(m) = msg.get("method").and_then(|m| m.as_str()) {
+            if let Some(rid) = msg.get("id").cloned() {
+                let resp = if m == "session/request_permission" {
+                    permission_response(rid, &msg)
+                } else {
+                    json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not supported"}})
+                };
+                if let Ok(mut l) = serde_json::to_string(&resp) {
+                    l.push('\n');
+                    let _ = sess.stdin.write_all(l.as_bytes()).await;
                 }
-                if let Some(err) = msg.get("error") {
-                    return Err(Error::Harness(format!(
-                        "acp {}: {}",
-                        methods[id],
-                        err.get("message")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("error")
-                    )));
+            } else if m == "session/update" {
+                let u = &msg["params"]["update"];
+                if let Some(label) = activity_label(u) {
+                    activity.set(label);
                 }
-                if methods[id] == "session/new" {
-                    // Patch the prompt request with the real session id.
-                    requests[2]["sessionId"] = msg["result"]["sessionId"].clone();
-                }
-                pending += 1;
-                if pending == requests.len() {
-                    break; // prompt response arrived — turn complete
+                match u["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk") => {
+                        if let Some(t) = u["content"]["text"].as_str() {
+                            acc.chunk(t);
+                        }
+                    }
+                    Some("agent_thought_chunk") | None => {}
+                    Some(_) => acc.boundary(),
                 }
             }
+            continue;
         }
-
-        drop(stdin); // close the pipe so the server can exit
-                     // Per-turn agent: don't wait indefinitely — kill if it lingers.
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .ok()
-            .transpose()
-            .map_err(|e| Error::Harness(format!("acp wait: {e}")))?;
-        child.kill_group();
-        let _ = child.kill().await;
-        if tokio::time::timeout(Duration::from_secs(1), &mut stderr_task)
-            .await
-            .is_err()
-        {
-            stderr_task.abort();
+        if msg.get("id").and_then(|i| i.as_u64()) == Some(id) {
+            if let Some(err) = msg.get("error") {
+                return Err(Error::Harness(format!(
+                    "acp {method}: {}",
+                    err.get("message").and_then(|m| m.as_str()).unwrap_or("error")
+                )));
+            }
+            return Ok(msg["result"].clone());
         }
-        let stderr = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
-        if pending < requests.len() {
-            let reason = match status {
-                Some(status) => format!("{bin} exited {status}"),
-                None => format!("{bin} closed stdout without completing the ACP turn"),
-            };
-            let tail: String = stderr.chars().rev().take(200).collect();
-            return Err(Error::Harness(format!(
-                "{reason}: {}",
-                tail.chars().rev().collect::<String>()
-            )));
-        }
-        if let Some(status) = status.filter(|status| !status.success()) {
-            tracing::warn!(%status, "acp: agent exited after completing the turn");
-        }
-        let reply = strip_thinking(acc.finish().trim());
-        if reply.is_empty() && !stderr.is_empty() {
-            tracing::debug!(stderr = %stderr.chars().take(500).collect::<String>(), "acp: empty reply");
-        }
-        Ok(TurnOutput { reply })
     }
+}
+
+/// Run one prompt on a live session and collect the reply text.
+async fn acp_prompt(sess: &mut LiveAcp, text: &str, activity: &Activity) -> Result<String> {
+    let mut acc = ReplyAccumulator::new();
+    acp_request(
+        sess,
+        "session/prompt",
+        ValuePrompt::params(text),
+        &mut acc,
+        activity,
+    )
+    .await?;
+    Ok(strip_thinking(acc.finish().trim()))
 }
 
 /// Collects the reply text from `agent_message_chunk` updates. Agents

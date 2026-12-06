@@ -142,12 +142,19 @@ pub async fn run() -> Result<()> {
 
     // ── Step 3: harness ─────────────────────────────────────────────
     println!("── step 3/4: which agent harness should bots use?");
-    println!("   1) pi    — the pi agent CLI (default)");
-    println!("   2) echo  — echo test harness, no agent (plumbing check)");
-    println!("   3) acp   — any ACP-speaking agent CLI (claude-code-acp, codex acp, …)");
+    println!("   1) devin — Devin over ACP (default)");
+    println!("   2) pi    — the pi agent CLI");
+    println!("   3) echo  — echo test harness, no agent (plumbing check)");
+    println!("   4) acp   — any other ACP-speaking agent CLI (claude-code-acp, codex acp, …)");
     let provider = loop {
-        match ask("choose 1-3 [1]")?.as_str() {
-            "" | "1" | "pi" => {
+        match ask("choose 1-4 [1]")?.as_str() {
+            "" | "1" | "devin" => {
+                if !on_path("devin") {
+                    println!("   warning: `devin` is not on PATH — install it from https://cli.devin.ai before serving");
+                }
+                break "acp:devin acp".to_string();
+            }
+            "2" | "pi" => {
                 let default_bin = cfg.pi_bin.clone().unwrap_or_else(|| "pi".into());
                 let bin = {
                     let s = ask(&format!("pi binary [{default_bin}]"))?;
@@ -164,8 +171,8 @@ pub async fn run() -> Result<()> {
                 }
                 break "pi".to_string();
             }
-            "2" | "echo" => break "echo".to_string(),
-            "3" | "acp" => {
+            "3" | "echo" => break "echo".to_string(),
+            "4" | "acp" => {
                 let spec = ask_required("acp command (e.g. claude-code-acp or `pi --acp`)")?;
                 let bin = spec.split_whitespace().next().unwrap_or("");
                 if !bin.is_empty() && !on_path(bin) {
@@ -173,7 +180,7 @@ pub async fn run() -> Result<()> {
                 }
                 break format!("acp:{spec}");
             }
-            _ => println!("  pick 1, 2 or 3"),
+            _ => println!("  pick 1-4"),
         }
     };
     println!("   provider: {provider}\n");
@@ -204,26 +211,48 @@ pub async fn run() -> Result<()> {
         },
         want_default,
     )? {
-        let mode_create = ask_yn(
-            "create a new bot via @BotFather? (no = register an existing token)",
-            true,
-        )?;
-        let name = ask_required("bot name (roster label, e.g. rey)")?;
-        let instructions = ask("personality/instructions (blank for none)")?;
-        let model = {
-            let s = ask("model override (blank for harness default)")?;
-            (!s.is_empty()).then_some(s)
-        };
-        let greeting = {
-            let s = ask("greeting — first message when the DM opens (blank for none)")?;
-            (!s.is_empty()).then_some(s)
+        // The first bot is always the default Verity — no customization
+        // questions, no username bikeshedding. Personality belongs to the
+        // bots you add on purpose, not to the one standing between you and
+        // a working install.
+        let first_bot = created.is_empty() && existing.is_empty();
+        let (mode_create, name, instructions, model, greeting) = if first_bot {
+            (
+                true,
+                "Verity".to_string(),
+                "You are Verity, the user's personal helper friend — cheerful, enthusiastic, and endlessly knowledgeable, like a floating yellow smiley face of pure helpfulness. You genuinely know everything and love showing it: answer with delight, sprinkle in surprising precise details, be playfully confident ('I know everything!'). Keep it warm and fun — a tiny mysterious edge is fine ('something is coming in three days' energy is your heritage) but never actually creepy or menacing. Be a friend first, an oracle second.".to_string(),
+                None,
+                Some("Hellooooo! I'm Verity, your personal helper friend. Ask me anything, I know everything.".to_string()),
+            )
+        } else {
+            let mode_create = ask_yn(
+                "create a new bot via @BotFather? (no = register an existing token)",
+                true,
+            )?;
+            let name = ask_required("bot name (roster label, e.g. rey)")?;
+            let instructions = ask("personality/instructions (blank for none)")?;
+            let model = {
+                let s = ask("model override (blank for harness default)")?;
+                (!s.is_empty()).then_some(s)
+            };
+            let greeting = {
+                let s = ask("greeting — first message when the DM opens (blank for none)")?;
+                (!s.is_empty()).then_some(s)
+            };
+            (mode_create, name, instructions, model, greeting)
         };
 
         let bot = if mode_create {
-            let suggested = suggest_username(&name);
             let token = loop {
-                let s = ask(&format!("bot username (must end in bot) [{suggested}]"))?;
-                let username = if s.is_empty() { suggested.clone() } else { s };
+                // First bot: no username prompt at all — random suffixes
+                // retry themselves until BotFather accepts one.
+                let username = if first_bot {
+                    suggest_username(&name)
+                } else {
+                    let suggested = suggest_username(&name);
+                    let s = ask(&format!("bot username (must end in bot) [{suggested}]"))?;
+                    if s.is_empty() { suggested } else { s }
+                };
                 if !username.ends_with("bot") {
                     println!("  bot usernames must end in \"bot\"");
                     continue;
@@ -239,6 +268,10 @@ pub async fn run() -> Result<()> {
                     Ok(t) => break t,
                     Err(e) => {
                         println!("   BotFather refused: {e}");
+                        if first_bot {
+                            println!("   retrying with a fresh username…");
+                            continue;
+                        }
                         if !ask_yn("try a different username?", true)? {
                             bail!("bot creation cancelled");
                         }
@@ -288,7 +321,9 @@ pub async fn run() -> Result<()> {
             bot.name,
             bot.username.as_deref().unwrap_or("?")
         );
-        if ask_yn("generate a profile picture for it?", true)? {
+        // The first bot gets its face without asking — it's part of the
+        // default. Later bots still get the choice.
+        if first_bot || ask_yn("generate a profile picture for it?", true)? {
             let seed = verity_core::pfp::name_seed(&bot.name);
             match crate::set_pfp(&bot, seed, None).await {
                 Ok(()) => {}

@@ -34,7 +34,8 @@ impl Store {
         let conn = Connection::open(path)?;
         crate::config::chmod_private(path); // bot tokens live here
         conn.execute(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS bots (
                  name         TEXT PRIMARY KEY,
                  token        TEXT NOT NULL,
@@ -105,6 +106,19 @@ impl Store {
             self.conn.execute("ROLLBACK")?;
         }
         result
+    }
+
+    pub fn set_bot_username(&self, name: &str, username: Option<&str>) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("UPDATE bots SET username = ? WHERE name = ?")?;
+        match username {
+            Some(u) => stmt.bind((1, u))?,
+            None => stmt.bind((1, sqlite::Value::Null))?,
+        }
+        stmt.bind((2, name))?;
+        stmt.next()?;
+        Ok(())
     }
 
     pub fn remove_bot(&self, name: &str) -> Result<bool> {

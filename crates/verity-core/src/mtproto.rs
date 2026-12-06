@@ -161,22 +161,6 @@ pub struct FmtSpan {
     pub lang: Option<String>,
 }
 
-/// One row of the account's chat list — the GUI's sidebar. Unlike
-/// [`GroupInfo`] this covers user DMs too, so bot conversations
-/// show up alongside groups.
-#[derive(Debug, Clone)]
-pub struct DialogInfo {
-    /// Bot-API style chat id — same shape [`GroupInfo::chat_id`].
-    pub chat_id: i64,
-    pub title: String,
-    pub peer: PeerRef,
-    /// True when this dialog is a bot account.
-    pub is_bot: bool,
-    /// `private` for user DMs; `forum`/`group`/`chat`/`channel`
-    /// otherwise.
-    pub kind: &'static str,
-}
-
 /// A normalized nudge for the GUI — enough to know which chat
 /// stream to refresh.
 #[derive(Debug, Clone)]
@@ -790,38 +774,6 @@ impl Tg {
         Ok(peer.as_ref().map(PeerRef::from))
     }
 
-    /// Every dialog in the account's chat list — the GUI's sidebar:
-    /// user DMs (bots included), groups and channels alike.
-    pub async fn list_dialogs(&self) -> Result<Vec<DialogInfo>> {
-        use grammers_client::types::Peer;
-        let mut out = Vec::new();
-        let mut dialogs = self.client.iter_dialogs();
-        while let Some(dialog) = dialogs
-            .next()
-            .await
-            .map_err(|e| Error::Mtproto(format!("dialogs: {e}")))?
-        {
-            let peer = dialog.peer();
-            let (is_bot, kind) = match peer {
-                Peer::User(u) => (u.is_bot(), "private"),
-                Peer::Group(g) if g.is_megagroup() => {
-                    let is_forum = matches!(&g.raw, tl::enums::Chat::Channel(c) if c.forum);
-                    (false, if is_forum { "forum" } else { "group" })
-                }
-                Peer::Group(_) => (false, "chat"),
-                Peer::Channel(_) => (false, "channel"),
-            };
-            out.push(DialogInfo {
-                chat_id: peer.id().bot_api_dialog_id(),
-                title: peer.name().unwrap_or_default().to_string(),
-                peer: PeerRef::from(peer),
-                is_bot,
-                kind,
-            });
-        }
-        Ok(out)
-    }
-
     /// Our own user id — used to gate bot DMs to the owner.
     pub async fn self_id(&self) -> Result<i64> {
         let me = self
@@ -1206,6 +1158,7 @@ impl Tg {
             None => Err(Error::Mtproto(format!("botfather: {ask} / {done}"))),
         }
     }
+
 
     /// Labels of the bot-picker keyboard @BotFather shows for `/mybots`
     /// — the whole fleet you own, not just registered teammates.

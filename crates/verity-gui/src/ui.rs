@@ -349,7 +349,27 @@ impl Default for SetupState {
     }
 }
 
+pub struct SettingsState {
+    pub open: bool,
+    /// One field per `verity_core::config::SETTINGS` entry, same order.
+    pub fields: Vec<TextEdit>,
+    pub status: String,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            fields: (0..verity_core::config::SETTINGS.len())
+                .map(|_| TextEdit::default())
+                .collect(),
+            status: String::new(),
+        }
+    }
+}
+
 pub struct State {
+    pub settings: SettingsState,
     pub worker: Option<mpsc::UnboundedSender<Cmd>>,
     pub dms: Vec<DmRow>,
     pub selected: Option<Sel>,
@@ -380,6 +400,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            settings: SettingsState::default(),
             worker: None,
             dms: Vec::new(),
             selected: None,
@@ -415,6 +436,113 @@ impl State {
     }
 }
 
+/// Populate the settings fields from disk when the screen opens — edits
+/// always start from what's actually configured.
+fn open_settings(s: &mut State) {
+    use verity_core::config::{Config, SETTINGS};
+    let cfg = Config::load().unwrap_or_default();
+    for (i, spec) in SETTINGS.iter().enumerate() {
+        let value = cfg.get(spec.key).unwrap_or_default();
+        s.settings.fields[i] = if spec.secret && !value.is_empty() {
+            TextEdit::new(&value).secure()
+        } else {
+            TextEdit::new(&value)
+        };
+    }
+    s.settings.status.clear();
+    s.settings.open = true;
+}
+
+fn save_settings(s: &mut State) {
+    use verity_core::config::{Config, SETTINGS};
+    match Config::load() {
+        Ok(mut cfg) => {
+            let mut bad = None;
+            for (i, spec) in SETTINGS.iter().enumerate() {
+                let value = s.settings.fields[i].text.trim();
+                let value = (!value.is_empty()).then(|| value.to_string());
+                if let Err(e) = cfg.set(spec.key, value) {
+                    bad = Some(format!("{}: {e}", spec.key));
+                    break;
+                }
+            }
+            if let Some(e) = bad {
+                s.settings.status = e;
+            } else {
+                match cfg.save() {
+                    Ok(()) => {
+                        s.settings.status = "saved — restart serve for changes to take effect".into();
+                    }
+                    Err(e) => s.settings.status = format!("save failed: {e}"),
+                }
+            }
+        }
+        Err(e) => s.settings.status = format!("config: {e}"),
+    }
+}
+
+fn settings_view(s: &State) -> El {
+    use verity_core::config::SETTINGS;
+    let mut card = col()
+        .key("settings-card")
+        .w(560.0)
+        .padding(24.0)
+        .gap(10.0)
+        .radius(18.0)
+        .continuous_corners()
+        .fill(c!(theme::BG_PANEL))
+        .border(1.0, c!(theme::HAIRLINE))
+        .child(title("Settings", theme::TITLE))
+        .child(muted(
+            "Same values as `verity settings` and the /set bot command — blank means default.",
+        ));
+
+    for (i, spec) in SETTINGS.iter().enumerate() {
+        let hint = if spec.default.is_empty() {
+            spec.label.to_string()
+        } else {
+            format!("{} — default: {}", spec.label, spec.default)
+        };
+        let mut input = text_input(&s.settings.fields[i], theme::BODY)
+            .key(spec.key)
+            .single_line()
+            .label(spec.label)
+            .placeholder(hint, c!(theme::TEXT_MUTED));
+        input = input.on_edit(move |s: &mut State| &mut s.settings.fields[i]);
+        if spec.secret {
+            input = input.secure();
+        }
+        card = card.child(input_shell(input));
+    }
+
+    if !s.settings.status.is_empty() {
+        card = card.child(
+            text(s.settings.status.clone())
+                .font(theme::LABEL)
+                .color(c!(theme::TEXT_MUTED))
+                .wrap(),
+        );
+    }
+    card = card.child(
+        row()
+            .gap(12.0)
+            .center_y()
+            .child(primary_button("settings-save", "Save", false, |s| {
+                save_settings(s);
+            }))
+            .child(subtle_button("settings-close", "close", |s| {
+                s.settings.open = false;
+            })),
+    );
+
+    col()
+        .w_full()
+        .h_full()
+        .center()
+        .fill(c!(theme::BG_CANVAS))
+        .child(card)
+}
+
 fn command_name(cmd: &Cmd) -> &'static str {
     match cmd {
         Cmd::Configure { .. } => "configure",
@@ -422,7 +550,6 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::LoginCode(_) => "login-code",
         Cmd::LoginPassword(_) => "login-password",
         Cmd::Refresh => "refresh",
-        Cmd::Poll => "poll",
         Cmd::Select(_) => "select",
         Cmd::Send(_) => "send",
         Cmd::SendFiles { .. } => "send-files",
@@ -545,6 +672,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         onboarding_view(s)
     } else if wizard_visible(s) {
         wizard_view(s)
+    } else if s.settings.open {
+        settings_view(s)
     } else {
         chat_view(s)
     }
@@ -1930,7 +2059,11 @@ fn chat_view(s: &State) -> El {
                 .font(theme::TITLE)
                 .color(c!(theme::TEXT_PRIMARY))
                 .truncate(),
-        );
+        )
+        .child(el().grow(1.0))
+        .child(subtle_button("open-settings", "⚙ settings", |s| {
+            open_settings(s);
+        }));
 
     let mut messages = col()
         .key("messages")

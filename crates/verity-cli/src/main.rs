@@ -32,6 +32,10 @@ enum Cmd {
     /// Interactive first-run wizard: API credentials, Telegram login,
     /// harness choice, and bot creation end to end
     Setup,
+    /// Interactive settings menu: view and edit config values — work/chat
+    /// models, API credentials, harness binary, mobile API. Same values
+    /// the /settings command edits from a Telegram DM
+    Settings,
     /// Set api_id/api_hash (my.telegram.org) and the harness binary
     Config {
         #[arg(long)]
@@ -261,6 +265,38 @@ enum BotCmd {
     },
 }
 
+/// Interactive settings menu over the same keys Telegram's `/set` and
+/// the desktop GUIs edit — one list, three frontends.
+fn settings_menu() -> Result<()> {
+    use verity_core::config::{Config, SETTINGS};
+    loop {
+        let cfg = Config::load()?;
+        println!("\nsettings — pick a number to edit, q to quit\n");
+        let lines = cfg.render_settings();
+        for (i, (spec, line)) in SETTINGS.iter().zip(&lines).enumerate() {
+            println!("  {}) {:<45} {}", i + 1, line, spec.label);
+        }
+        let pick = prompt("\nedit which")?;
+        if matches!(pick.as_str(), "q" | "quit" | "") {
+            return Ok(());
+        }
+        let idx: usize = match pick.trim().parse::<usize>() {
+            Ok(n) if n >= 1 && n <= SETTINGS.len() => n - 1,
+            _ => {
+                println!("  pick 1-{}", SETTINGS.len());
+                continue;
+            }
+        };
+        let spec = &SETTINGS[idx];
+        let cur = cfg.get(spec.key);
+        let input = prompt_keep(&format!("{}", spec.key), cur, spec.secret)?;
+        let mut cfg = cfg;
+        cfg.set(spec.key, input)?;
+        cfg.save()?;
+        println!("  saved");
+    }
+}
+
 pub(crate) fn prompt(label: &str) -> Result<String> {
     print!("{label}: ");
     std::io::stdout().flush()?;
@@ -424,6 +460,9 @@ async fn run() -> Result<()> {
     match cmd {
         Cmd::Setup => {
             setup::run().await?;
+        }
+        Cmd::Settings => {
+            settings_menu()?;
         }
 
         Cmd::Config {

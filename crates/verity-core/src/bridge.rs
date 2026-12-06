@@ -1,6 +1,7 @@
 //! The quiet-bot loop. Each registered bot long-polls its own Bot API
-//! updates; a DM from the owner gets: 🕒 while queued → 👀 → typing →
-//! work → ✅ → rich replies (split at the 32k cap). No tool-call spam.
+//! updates; a work-lane DM from the owner gets: 🕒 while queued → 👀 →
+//! typing → work → ✅ → rich replies (split at the 32k cap). Fast-lane
+//! chitchat skips reactions entirely. No tool-call spam.
 //! Bots live purely in 1:1 chats — only the owner's DM is answered;
 //! everything else gets silence.
 //!
@@ -64,7 +65,7 @@ const MAX_HELPERS: usize = 3;
 const PROGRESS_AFTER: Duration = Duration::from_secs(12);
 const PROGRESS_TICK: Duration = Duration::from_secs(20);
 /// How many agent turns may run at once per bot; extra messages queue on
-/// the semaphore (marked 🕒 while they wait). `VERITY_MAX_TURNS` overrides.
+/// the semaphore (work turns are marked 🕒 while they wait). `VERITY_MAX_TURNS` overrides.
 fn max_turns() -> usize {
     std::env::var("VERITY_MAX_TURNS")
         .ok()
@@ -467,6 +468,12 @@ async fn handle_message(
     if text.trim().is_empty() {
         return;
     }
+    // Settings commands never reach the agent — they answer immediately.
+    let t = text.trim();
+    if t == "/settings" || t == "/set" || t.starts_with("/set ") {
+        handle_settings(api, chat_id, msg.message_id, t).await;
+        return;
+    }
     // /start → the greeting ritual (sent once; the kv flag marks it).
     if text.trim() == "/start" {
         let gkey = format!("greeted:{}", bot.name);
@@ -478,18 +485,23 @@ async fn handle_message(
         }
     }
     debug!(bot = %bot.name, %text, "turn request");
+    let fast_lane = uses_fast_lane(&text);
     let pkey = pending_key(&bot.name, msg.message_id, chat_id);
     let pval = text.clone();
     if let Err(e) = db_call(&env.db, move |s| s.kv_set(&pkey, &pval)).await {
         warn!(bot = %bot.name, error = %e, "pending turn write failed");
     }
-    // Acknowledge immediately — queued behind other turns, the 🕒 says
+    // Acknowledge work immediately — queued behind other turns, the 🕒 says
     // "recorded, will get to it". `handle_turn` swaps it to 👀 on start.
-    let _ = api.set_reaction(chat_id, msg.message_id, "🕒").await;
+    if !fast_lane {
+        let _ = api.set_reaction(chat_id, msg.message_id, "🕒").await;
+    }
     let _permit = sem.acquire().await.ok();
     if let Err(e) = handle_turn(api, bot, env, chat_id, msg.message_id, &text).await {
         warn!(bot = %bot.name, error = %e, "turn failed");
-        let _ = api.set_reaction(chat_id, msg.message_id, "⚠️").await;
+        if !fast_lane {
+            let _ = api.set_reaction(chat_id, msg.message_id, "⚠️").await;
+        }
         let detail: String = e.to_string().chars().take(300).collect();
         let _ = api
             .send_message(
@@ -1091,8 +1103,40 @@ fn db_call<T: Send + 'static>(
     }
 }
 
-/// A human-facing turn: reaction, typing keep-alive, progress message on
-/// slow work, ✅ when the reply lands.
+/// `/settings` and `/set key value` — the chat-side settings menu. Any
+/// owner DM can use it; secrets stay masked in the readout.
+async fn handle_settings(api: &BotApi, chat_id: i64, mid: i64, text: &str) {
+    let reply = if text == "/settings" {
+        let cfg = crate::config::Config::load().unwrap_or_default();
+        let mut out = String::from("settings — change with /set <key> <value>, clear with /set <key>\n\n");
+        for line in cfg.render_settings() {
+            out.push_str(&format!("{line}\n"));
+        }
+        out
+    } else {
+        let mut parts = text.splitn(3, ' ');
+        let _cmd = parts.next();
+        let key = parts.next().unwrap_or("");
+        let value = parts.next().map(str::trim).filter(|v| !v.is_empty());
+        match crate::config::Config::load() {
+            Ok(mut cfg) => match cfg.set(key, value.map(String::from)) {
+                Ok(()) => match cfg.save() {
+                    Ok(()) => match value {
+                        Some(v) => format!("{key} = {v}"),
+                        None => format!("{key} cleared — back to default"),
+                    },
+                    Err(e) => format!("save failed: {e}"),
+                },
+                Err(e) => format!("{e}"),
+            },
+            Err(e) => format!("config: {e}"),
+        }
+    };
+    let _ = send_reply(api, chat_id, &reply, Some(mid)).await;
+}
+
+/// A human-facing turn: work-lane reaction, typing keep-alive, progress
+/// message on slow work, ✅ when the reply lands.
 async fn handle_turn(
     api: &BotApi,
     bot: &Bot,
@@ -1101,7 +1145,10 @@ async fn handle_turn(
     message_id: i64,
     text: &str,
 ) -> Result<()> {
-    let _ = api.set_reaction(chat_id, message_id, "👀").await;
+    let fast_lane = uses_fast_lane(text);
+    if !fast_lane {
+        let _ = api.set_reaction(chat_id, message_id, "👀").await;
+    }
     // Re-mark the turn pending under the current key: `handle_message`
     // already wrote it before queuing, but a recovered legacy record or a
     // failed early write would otherwise leave a mid-turn crash unrecoverable.
@@ -1143,21 +1190,23 @@ async fn handle_turn(
     }
     // Turn over — clear the pending record and the ⏳ id that rode
     // beside it, then resolve the 👀: ✅ only when the turn spawned
-    // helpers; a plain reply leaves no mark.
+    // helpers; a plain reply leaves no mark. Chat-lane turns never wore one.
     let pkey = pending_key(&bot.name, message_id, chat_id);
     let _ = db_call(&env.db, move |s| {
         s.kv_del(&pkey)?;
         s.kv_del(&gkey)
     })
     .await;
-    match &result {
-        Ok(o) if o.helpers => {
-            let _ = api.set_reaction(chat_id, message_id, "✅").await;
+    if !fast_lane {
+        match &result {
+            Ok(o) if o.helpers => {
+                let _ = api.set_reaction(chat_id, message_id, "✅").await;
+            }
+            Ok(_) => {
+                let _ = api.clear_reaction(chat_id, message_id).await;
+            }
+            Err(_) => {} // upstream marks ⚠️, which also replaces the 👀
         }
-        Ok(_) => {
-            let _ = api.clear_reaction(chat_id, message_id).await;
-        }
-        Err(_) => {} // upstream marks ⚠️, which also replaces the 👀
     }
     // `:::shutdown:::` / `:::restart:::` fire only here: the reply is on
     // the wire and the pending record cleared, so a restart can never
@@ -1199,24 +1248,46 @@ fn pending_prefix(bot_name: &str) -> String {
 /// configured with for this turn only. Real work keeps the configured
 /// model (None → the provider spec's own default).
 fn turn_model(configured: &Option<String>, text: &str) -> Option<String> {
-    if quick_prompt(text) {
-        fast_model().or_else(|| configured.clone())
-    } else {
+    if let Some(model) = fast_lane_model(text) {
+        Some(model)
+    } else if quick_prompt(text) {
         configured.clone()
+    } else {
+        configured
+            .clone()
+            .or_else(|| crate::config::Config::load().map(|c| c.work_model()).ok())
     }
 }
 
-/// `VERITY_FAST_MODEL` names the fast-lane model; `off`/`none`/empty
-/// disables the lane (every turn uses the configured model). Default
+fn fast_lane_model(text: &str) -> Option<String> {
+    if quick_prompt(text) {
+        fast_model()
+    } else {
+        None
+    }
+}
+
+fn uses_fast_lane(text: &str) -> bool {
+    fast_lane_model(text).is_some()
+}
+
+/// `VERITY_FAST_MODEL` names the fast-lane model and overrides everything;
+/// `off`/`none`/empty disables the lane (every turn uses the configured
+/// model). Otherwise the `chat_model` setting wins, defaulting to
 /// `swe-2-flash-medium` — free and quick to first token.
 fn fast_model() -> Option<String> {
     match std::env::var("VERITY_FAST_MODEL") {
         Ok(v) => {
             let v = v.trim();
-            (!v.is_empty() && !matches!(v, "off" | "none" | "None")).then(|| v.to_string())
+            return (!v.is_empty() && !matches!(v, "off" | "none" | "None"))
+                .then(|| v.to_string());
         }
-        Err(_) => Some("swe-2-flash-medium".into()),
+        Err(_) => {}
     }
+    crate::config::Config::load()
+        .map(|c| c.chat_model())
+        .ok()
+        .or_else(|| Some(crate::config::DEFAULT_CHAT_MODEL.into()))
 }
 
 /// Is this prompt clearly chitchat? Deliberately conservative — only
@@ -1799,8 +1870,34 @@ mod tests {
         }
     }
 
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvOverride {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvOverride {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_message_survives_restart() {
+        let _env_guard = ENV_LOCK.lock().await;
+        let _fast_model = EnvOverride::set("VERITY_FAST_MODEL", "test-fast-model");
         let mock = mock_api().await;
         let dir = std::env::temp_dir().join(format!("verity-queued-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1833,13 +1930,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if mock
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(m, _)| m == "setMessageReaction")
-                {
+                if !recover_pending(&db, "scout").await.is_empty() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1847,6 +1938,16 @@ mod tests {
         })
         .await
         .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !mock
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "setMessageReaction"),
+            "fast-lane queueing should be reaction-free"
+        );
         assert!(!task.is_finished());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
@@ -1855,13 +1956,15 @@ mod tests {
         assert_eq!(pending, vec![(42, Some(4242), "queued hello".into())]);
     }
 
-    /// Full quiet-bot turn against the mock: 👀 (🕒 is set earlier, at
+    /// Full work-lane turn against the mock: 👀 (🕒 is set earlier, at
     /// dispatch) → typing → work → rich
     /// reply → ✅. Exercises `handle_turn` end to end, DB included.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn turn_flow_against_mock_api() {
+        let _env_guard = ENV_LOCK.lock().await;
         let mock = mock_api().await;
-        std::env::set_var("VERITY_BOT_API_BASE", &mock.base);
+        let _api_base = EnvOverride::set("VERITY_BOT_API_BASE", &mock.base);
+        let _fast_model = EnvOverride::set("VERITY_FAST_MODEL", "test-fast-model");
 
         let dir = std::env::temp_dir().join(format!("verity-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1885,7 +1988,7 @@ mod tests {
         let api = BotApi::new("TESTTOKEN").with_base(&mock.base);
 
         // The owner's DM with the bot — chat id is their user id.
-        handle_turn(&api, &bot, &env, 4242, 42, "hello verity")
+        handle_turn(&api, &bot, &env, 4242, 42, "fix hello verity")
             .await
             .unwrap();
 
@@ -1905,7 +2008,7 @@ mod tests {
             .find(|(m, _)| m == "sendRichMessage")
             .expect("rich reply");
         let md = rich.1["rich_message"]["markdown"].as_str().unwrap_or("");
-        assert!(md.contains("heard: hello verity"), "reply body: {md}");
+        assert!(md.contains("heard: fix hello verity"), "reply body: {md}");
         // The answer threads back to the message that asked (id 42).
         assert_eq!(
             rich.1["reply_parameters"]["message_id"].as_i64(),
@@ -1920,6 +2023,71 @@ mod tests {
             .filter_map(|(_, b)| b["reaction"][0]["emoji"].as_str())
             .collect();
         assert_eq!(reactions, ["👀"], "👀 set, then cleared on plain reply");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fast-lane chat still gets a typed, threaded answer, but leaves the
+    /// triggering message completely reaction-free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_lane_turn_is_reaction_free() {
+        let _env_guard = ENV_LOCK.lock().await;
+        let mock = mock_api().await;
+        let _api_base = EnvOverride::set("VERITY_BOT_API_BASE", &mock.base);
+        let _fast_model = EnvOverride::set("VERITY_FAST_MODEL", "test-fast-model");
+
+        let dir = std::env::temp_dir().join(format!("verity-fast-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = Env {
+            db: dir.join("state.sqlite"),
+            make: Arc::new(|_: &str| -> Arc<dyn Harness> { Arc::new(crate::harness::EchoHarness) }),
+            tg: None,
+            owner_id: Some(4242),
+            dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            hb: Heartbeat::default(),
+        };
+        let bot = Bot {
+            name: "scout".into(),
+            token: "TESTTOKEN".into(),
+            username: Some("scoutbot".into()),
+            instructions: String::new(),
+            provider: "echo".into(),
+            model: None,
+            greeting: None,
+        };
+        let api = BotApi::new("TESTTOKEN").with_base(&mock.base);
+
+        handle_turn(&api, &bot, &env, 4242, 42, "hello verity")
+            .await
+            .unwrap();
+
+        let calls = mock.calls.lock().unwrap();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(
+            methods.contains(&"sendChatAction"),
+            "typing action: {methods:?}"
+        );
+        assert!(
+            methods.contains(&"sendRichMessage"),
+            "rich reply: {methods:?}"
+        );
+        assert!(
+            !methods.contains(&"setMessageReaction"),
+            "fast-lane reactions: {methods:?}"
+        );
+
+        let rich = calls
+            .iter()
+            .find(|(m, _)| m == "sendRichMessage")
+            .expect("rich reply");
+        let md = rich.1["rich_message"]["markdown"].as_str().unwrap_or("");
+        assert!(md.contains("heard: hello verity"), "reply body: {md}");
+        assert_eq!(
+            rich.1["reply_parameters"]["message_id"].as_i64(),
+            Some(42),
+            "reply_parameters: {}",
+            rich.1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
