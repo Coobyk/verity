@@ -31,6 +31,17 @@ used to carry drifting copies).
 - Release binary: `cargo build --release -p verity-cli`
 - Run: `verity serve` (foreground bridge), `verity supervise` (supervised)
 
+## Privacy boundary (the repo is PUBLIC)
+
+- Private data lives in the checkout by design — `config.toml`,
+  `state.sqlite*`, `*.session`, `deaths/`, `media/`, backup staging
+  (`*.part`, `*.7z`) — and must NEVER be committed or pushed. It is
+  gitignored; do not `git add -f` or `git add -A` around that.
+- Mechanical backstop: tracked `hooks/pre-push` refuses pushes
+  containing those files or token/key-shaped content. It activates
+  with `git config core.hooksPath hooks` (done on this machine; fresh
+  clones need it once — mention it when onboarding a new install).
+
 ## Architecture rules that matter
 
 - **ACP sessions are persistent.** `harness.rs` keeps one `devin acp`
