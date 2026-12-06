@@ -1,10 +1,20 @@
-/target
-*.session
+# ============================================================
+# PRIVATE DATA — never commit, never push. This repo is public
+# and the data home typically IS this checkout; everything your
+# Verity knows or proves identity with lives in these files.
+# ============================================================
 config.toml
 state.sqlite*
+*.session
 deaths/
-.wrangler/
 media/
+*.part
+*.7z
+*.log
+
+# Build output
+/target
+.wrangler/
 
 # Android app
 android/.gradle/

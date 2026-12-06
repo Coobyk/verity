@@ -1,0 +1,47 @@
+#!/bin/sh
+# Verity pre-push guard: refuse to publish private data or secrets.
+# The repo is public and agent-driven — this hook is the mechanical
+# backstop behind .gitignore and the system prompt's rules. Install
+# with: git config core.hooksPath hooks
+z40=0000000000000000000000000000000000000000
+fail=""
+
+scan_range() {
+    # Forbidden file names anywhere in the pushed commits.
+    names=$(git diff --name-only "$1" 2>/dev/null)
+    for f in $names; do
+        base=$(basename "$f")
+        case "$base" in
+            config.toml|state.sqlite|state.sqlite-*|*.session|backup.7z|setup.7z|*.part)
+                fail="$fail\n  forbidden file: $f";;
+        esac
+        case "$f" in
+            deaths/*|media/*)
+                fail="$fail\n  forbidden path: $f";;
+        esac
+    done
+    # Token-shaped or key-shaped secrets in added lines.
+    hits=$(git diff "$1" 2>/dev/null | grep '^+' | grep -vE '^\+\+\+' | \
+        grep -E '[0-9]{8,12}:AA[A-Za-z0-9_-]{33}|-----BEGIN [A-Z ]*PRIVATE KEY-----' | head -3)
+    if [ -n "$hits" ]; then
+        fail="$fail\n  secret-shaped content in diff (bot token or private key)"
+    fi
+}
+
+while read local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$z40" ] && continue
+    if [ "$remote_sha" = "$z40" ]; then
+        # New ref: scan the tip commit against the empty tree.
+        scan_range "4b825dc642cb6eb9a060e54bf8d69288fbee4904..$local_sha"
+    else
+        scan_range "$remote_sha..$local_sha"
+    fi
+done
+
+if [ -n "$fail" ]; then
+    echo "pre-push: REFUSED — private data or secrets in push:" >&2
+    printf "$fail\n" >&2
+    echo "Remove them from the commits (they do not belong on a public repo)." >&2
+    exit 1
+fi
+exit 0
