@@ -1,5 +1,5 @@
 //! The quiet-bot loop. Each registered bot long-polls its own Bot API
-//! updates; a work-lane DM from the owner gets: 🕒 while queued → 👀 →
+//! updates; a work-lane DM from the owner gets: 👀 once started →
 //! typing → work → ✅ → rich replies (split at the 32k cap). Fast-lane
 //! chitchat skips reactions entirely. No tool-call spam.
 //! Bots live purely in 1:1 chats — only the owner's DM is answered;
@@ -65,7 +65,7 @@ const MAX_HELPERS: usize = 3;
 const PROGRESS_AFTER: Duration = Duration::from_secs(12);
 const PROGRESS_TICK: Duration = Duration::from_secs(20);
 /// How many agent turns may run at once per bot; extra messages queue on
-/// the semaphore (work turns are marked 🕒 while they wait). `VERITY_MAX_TURNS` overrides.
+/// the semaphore without a reaction. `VERITY_MAX_TURNS` overrides.
 fn max_turns() -> usize {
     std::env::var("VERITY_MAX_TURNS")
         .ok()
@@ -284,7 +284,7 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
 
     // Per-message work runs in tasks so a slow turn never mutes the bot:
     // the poll loop spawns and keeps polling. Turns themselves are
-    // bounded by `sem` — queued messages wait marked 🕒.
+    // bounded by `sem` — queued messages wait silently in sqlite.
     let mut inflight = tokio::task::JoinSet::new();
     let sem = Arc::new(Semaphore::new(max_turns()));
     // Consecutive getUpdates 409s — reset on the first clean poll.
@@ -491,11 +491,8 @@ async fn handle_message(
     if let Err(e) = db_call(&env.db, move |s| s.kv_set(&pkey, &pval)).await {
         warn!(bot = %bot.name, error = %e, "pending turn write failed");
     }
-    // Acknowledge work immediately — queued behind other turns, the 🕒 says
-    // "recorded, will get to it". `handle_turn` swaps it to 👀 on start.
-    if !fast_lane {
-        let _ = api.set_reaction(chat_id, msg.message_id, "🕒").await;
-    }
+    // No queued reaction: sqlite is the acknowledgement, and `handle_turn`
+    // marks 👀 only once the turn actually starts.
     let _permit = sem.acquire().await.ok();
     if let Err(e) = handle_turn(api, bot, env, chat_id, msg.message_id, &text).await {
         warn!(bot = %bot.name, error = %e, "turn failed");
@@ -1956,8 +1953,74 @@ mod tests {
         assert_eq!(pending, vec![(42, Some(4242), "queued hello".into())]);
     }
 
-    /// Full work-lane turn against the mock: 👀 (🕒 is set earlier, at
-    /// dispatch) → typing → work → rich
+    /// Queued work is recorded in sqlite but stays reaction-free until the
+    /// turn actually starts — no clock pill just for waiting in line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_work_turn_is_reaction_free_until_started() {
+        let _env_guard = ENV_LOCK.lock().await;
+        let _fast_model = EnvOverride::set("VERITY_FAST_MODEL", "test-fast-model");
+        let mock = mock_api().await;
+        let dir = std::env::temp_dir().join(format!("verity-queued-work-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = Env {
+            db: dir.join("state.sqlite"),
+            make: Arc::new(|_: &str| -> Arc<dyn Harness> { Arc::new(crate::harness::EchoHarness) }),
+            tg: None,
+            owner_id: Some(4242),
+            dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            hb: Heartbeat::default(),
+        };
+        let bot = Bot {
+            name: "scout".into(),
+            token: "TESTTOKEN".into(),
+            username: Some("scoutbot".into()),
+            instructions: String::new(),
+            provider: "echo".into(),
+            model: None,
+            greeting: None,
+        };
+        let api = BotApi::new("TESTTOKEN").with_base(&mock.base);
+        let db = env.db.clone();
+        let task = tokio::spawn(async move {
+            let msg = serde_json::from_value(serde_json::json!({
+                "message_id": 42, "chat": {"id": 4242, "type": "private"},
+                "date": 0, "text": "fix the queued-work reaction"
+            }))
+            .unwrap();
+            handle_message(&api, &bot, &env, 4242, Arc::new(Semaphore::new(0)), msg).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !recover_pending(&db, "scout").await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !mock
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "setMessageReaction"),
+            "queued work should not wear a reaction before it starts"
+        );
+        assert!(!task.is_finished());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let pending = recover_pending(&db, "scout").await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            pending,
+            vec![(42, Some(4242), "fix the queued-work reaction".into())]
+        );
+    }
+
+    /// Full work-lane turn against the mock: 👀 → typing → work → rich
     /// reply → ✅. Exercises `handle_turn` end to end, DB included.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn turn_flow_against_mock_api() {
