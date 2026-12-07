@@ -168,8 +168,36 @@ pub enum TgEvent {
     /// A new or edited message landed in `chat_hint` (Bot-API style
     /// id — the DM partner's user id for private chats).
     Message { chat_hint: i64, msg: TopicMessage },
-    /// Anything else Telegram pushed (reads, typing, pins…).
+    /// Owner is actively typing or syncing a non-empty cloud draft in the DM
+    /// with `peer_id` (bare user id of the bot / peer).
+    Typing { peer_id: i64, active: bool },
+    /// Anything else Telegram pushed (reads, pins…).
     Other,
+}
+
+/// Tracks whether the owner is currently composing a message in each bot's DM
+/// (observed via MTProto `UpdateDraftMessage` cloud-draft sync and `UpdateUserTyping`).
+#[derive(Debug, Clone, Default)]
+pub struct TypingTracker {
+    state: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<i64, (bool, std::time::Instant)>>>,
+}
+
+impl TypingTracker {
+    pub fn record(&self, peer_id: i64, active: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .insert(peer_id, (active, std::time::Instant::now()));
+    }
+
+    /// True if `peer_id` had an active typing/draft update within `ttl`.
+    pub fn is_typing(&self, peer_id: i64, ttl: std::time::Duration) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .get(&peer_id)
+            .is_some_and(|(active, at)| *active && at.elapsed() <= ttl)
+    }
 }
 
 /// One sticker of a fetched set, downloaded to `path`.
@@ -1755,6 +1783,31 @@ impl Tg {
                 Update::NewMessage(m) | Update::MessageEdited(m) => TgEvent::Message {
                     chat_hint: m.peer_id().bot_api_dialog_id(),
                     msg: Self::topic_message(&m),
+                },
+                Update::Raw(raw) => match raw.raw {
+                    tl::enums::Update::DraftMessage(d) => {
+                        let peer_id = match d.peer {
+                            tl::enums::Peer::User(u) => u.user_id,
+                            tl::enums::Peer::Chat(c) => c.chat_id,
+                            tl::enums::Peer::Channel(c) => c.channel_id,
+                        };
+                        let active = matches!(
+                            d.draft,
+                            tl::enums::DraftMessage::Message(ref dm) if !dm.message.trim().is_empty()
+                        );
+                        TgEvent::Typing { peer_id, active }
+                    }
+                    tl::enums::Update::UserTyping(t) => {
+                        let active = !matches!(
+                            t.action,
+                            tl::enums::SendMessageAction::SendMessageCancelAction
+                        );
+                        TgEvent::Typing {
+                            peer_id: t.user_id,
+                            active,
+                        }
+                    }
+                    _ => TgEvent::Other,
                 },
                 _ => TgEvent::Other,
             });

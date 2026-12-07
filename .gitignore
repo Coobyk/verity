@@ -4,10 +4,14 @@
 # Verity knows or proves identity with lives in these files.
 # ============================================================
 config.toml
+mcp.json
 state.sqlite*
 *.session
 deaths/
 media/
+history/
+bots/
+models/
 *.part
 *.7z
 *.log

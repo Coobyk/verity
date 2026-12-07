@@ -49,6 +49,12 @@ pub struct Message {
     pub photo: Option<Vec<PhotoSize>>,
     /// Attached file — includes images sent "uncompressed".
     pub document: Option<Document>,
+    /// Voice note (OGG Opus).
+    pub voice: Option<Voice>,
+    /// Audio file attachment.
+    pub audio: Option<Audio>,
+    /// Partial quote when the user highlights part of a message to reply to.
+    pub quote: Option<TextQuote>,
     pub reply_to_message: Option<Box<Message>>,
 }
 
@@ -69,6 +75,34 @@ pub struct Document {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Voice {
+    pub file_id: String,
+    pub duration: i64,
+    pub mime_type: Option<String>,
+    pub file_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Audio {
+    pub file_id: String,
+    pub duration: i64,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TextQuote {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StoppedMessageGeneration {
+    pub chat: Chat,
+    pub draft_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CallbackQuery {
     pub id: String,
     pub data: Option<String>,
@@ -81,6 +115,7 @@ pub struct Update {
     pub message: Option<Message>,
     pub edited_message: Option<Message>,
     pub callback_query: Option<CallbackQuery>,
+    pub stopped_message_generation: Option<StoppedMessageGeneration>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -159,6 +194,12 @@ impl BotApi {
         self.call("getMe", &json!({})).await
     }
 
+    /// Clear all visible slash commands so Telegram shows zero `/` menu commands.
+    pub async fn delete_my_commands(&self) -> Result<()> {
+        let _: bool = self.call("deleteMyCommands", &json!({})).await?;
+        Ok(())
+    }
+
     /// Long-poll for updates. `timeout` is server-side seconds.
     pub async fn get_updates(&self, offset: i64, timeout: u32) -> Result<Vec<Update>> {
         self.call(
@@ -166,7 +207,12 @@ impl BotApi {
             &json!({
                 "offset": offset,
                 "timeout": timeout,
-                "allowed_updates": ["message", "edited_message", "callback_query"],
+                "allowed_updates": [
+                    "message",
+                    "edited_message",
+                    "callback_query",
+                    "stopped_message_generation"
+                ],
             }),
         )
         .await

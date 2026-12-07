@@ -974,7 +974,7 @@ async fn drain_updates(tg: &Tg, dms: &mut [Dm], selected: Option<i64>, emit: &Em
         Ok(events) => {
             let hit = events.iter().any(|ev| match ev {
                 TgEvent::Message { chat_hint, .. } => selected == Some(*chat_hint),
-                TgEvent::Other => false,
+                TgEvent::Typing { .. } | TgEvent::Other => false,
             });
             if hit {
                 if let Some(id) = selected {

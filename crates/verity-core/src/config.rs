@@ -38,10 +38,21 @@ pub struct Config {
     pub work_model: Option<String>,
     /// Model for quick chitchat turns. Absent = [`DEFAULT_CHAT_MODEL`].
     pub chat_model: Option<String>,
+    /// Native Telegram streaming mode: "off" (default), "draft", or "rich_draft".
+    pub stream_replies: Option<String>,
+    /// Public base URL used for MCP connect links (e.g. "http://my-vps:8787").
+    pub public_url: Option<String>,
+    /// Optional webhook secret (falls back to api_token if unset).
+    pub webhook_secret: Option<String>,
+    /// Optional custom voice transcription command template (e.g. "whisper-cli -m ... {input}").
+    pub voice_cmd: Option<String>,
+    /// Optional voice model override for the built-in CPU transcriber.
+    pub voice_model: Option<String>,
 }
 
 pub const DEFAULT_WORK_MODEL: &str = "swe-2-1-high";
 pub const DEFAULT_CHAT_MODEL: &str = "swe-2-flash-medium";
+pub const DEFAULT_STREAM_REPLIES: &str = "off";
 
 /// One user-editable settings key, shared by the CLI menu, the Telegram
 /// `/settings` command, and the desktop GUIs.
@@ -56,14 +67,19 @@ pub struct SettingSpec {
 
 /// Every editable config field, in menu order.
 pub const SETTINGS: &[SettingSpec] = &[
-    SettingSpec { key: "work_model", label: "work model (real turns)", secret: false, default: DEFAULT_WORK_MODEL },
-    SettingSpec { key: "chat_model", label: "chat model (quick chitchat)", secret: false, default: DEFAULT_CHAT_MODEL },
+    SettingSpec { key: "work_model", label: "work model (subagents & heavy work)", secret: false, default: DEFAULT_WORK_MODEL },
+    SettingSpec { key: "chat_model", label: "chat model (main conversation)", secret: false, default: DEFAULT_CHAT_MODEL },
+    SettingSpec { key: "stream_replies", label: "native Telegram streaming (off|draft|rich_draft)", secret: false, default: DEFAULT_STREAM_REPLIES },
+    SettingSpec { key: "public_url", label: "public base URL for MCP connect links", secret: false, default: "" },
+    SettingSpec { key: "webhook_secret", label: "webhook secret (defaults to api_token)", secret: true, default: "" },
+    SettingSpec { key: "voice_cmd", label: "custom voice transcription command", secret: false, default: "" },
+    SettingSpec { key: "voice_model", label: "voice CPU model override", secret: false, default: "" },
     SettingSpec { key: "api_id", label: "Telegram api_id", secret: false, default: "" },
     SettingSpec { key: "api_hash", label: "Telegram api_hash", secret: true, default: "" },
     SettingSpec { key: "owner_id", label: "owner user id", secret: false, default: "" },
     SettingSpec { key: "pi_bin", label: "pi binary", secret: false, default: "pi" },
-    SettingSpec { key: "api_bind", label: "mobile API bind address", secret: false, default: "" },
-    SettingSpec { key: "api_token", label: "mobile API bearer token", secret: true, default: "" },
+    SettingSpec { key: "api_bind", label: "API / webhook / MCP bind address", secret: false, default: "" },
+    SettingSpec { key: "api_token", label: "API bearer token", secret: true, default: "" },
 ];
 
 impl Config {
@@ -86,6 +102,39 @@ impl Config {
 
     pub fn db_path() -> Result<PathBuf> {
         Ok(Self::home()?.join("state.sqlite"))
+    }
+
+    /// Per-bot workspace directory: `<home>/bots/<slug>` (sanitized lowercase name).
+    /// Each bot gets its own isolated folder (`bots/verity`, `bots/anotherbotity`, ...).
+    pub fn bot_dir(bot_name: &str) -> Result<PathBuf> {
+        let slug: String = bot_name
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let slug = if slug.is_empty() { "default" } else { slug };
+        Ok(Self::home()?.join("bots").join(slug))
+    }
+
+    /// Per-bot Markdown history folder: `<bot_dir>/history`.
+    pub fn bot_history_dir(bot_name: &str) -> Result<PathBuf> {
+        Ok(Self::bot_dir(bot_name)?.join("history"))
+    }
+
+    /// Native Telegram streaming mode ("off", "draft", or "rich_draft").
+    pub fn stream_replies(&self) -> &str {
+        match self.stream_replies.as_deref().map(str::trim) {
+            Some("draft") => "draft",
+            Some("rich_draft") => "rich_draft",
+            _ => DEFAULT_STREAM_REPLIES,
+        }
     }
 
     pub fn load() -> Result<Self> {
@@ -129,6 +178,11 @@ impl Config {
             "api_token" => self.api_token.clone(),
             "work_model" => self.work_model.clone(),
             "chat_model" => self.chat_model.clone(),
+            "stream_replies" => self.stream_replies.clone(),
+            "public_url" => self.public_url.clone(),
+            "webhook_secret" => self.webhook_secret.clone(),
+            "voice_cmd" => self.voice_cmd.clone(),
+            "voice_model" => self.voice_model.clone(),
             _ => None,
         }
     }
@@ -151,6 +205,11 @@ impl Config {
             "api_token" => self.api_token = value,
             "work_model" => self.work_model = value,
             "chat_model" => self.chat_model = value,
+            "stream_replies" => self.stream_replies = value,
+            "public_url" => self.public_url = value,
+            "webhook_secret" => self.webhook_secret = value,
+            "voice_cmd" => self.voice_cmd = value,
+            "voice_model" => self.voice_model = value,
             _ => unreachable!(),
         }
         Ok(())

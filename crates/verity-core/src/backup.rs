@@ -64,7 +64,11 @@ const RESTORE_SCAN: usize = 500;
 /// the Bot API's 20MB getFile ceiling, and dev trees don't help a
 /// restored machine run (the repo re-clones, the binary ships).
 fn skip(path: &Path, name: &str, skip_dirs: &[&str]) -> bool {
-    (path.is_dir() && (name == "target" || name == "math-cache" || skip_dirs.contains(&name)))
+    (path.is_dir()
+        && (name == "target"
+            || name == "math-cache"
+            || name == "models"
+            || skip_dirs.contains(&name)))
         || name.ends_with("-wal")
         || name.ends_with("-shm")
         || name.ends_with(".part")

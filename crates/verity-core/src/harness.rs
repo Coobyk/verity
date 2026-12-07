@@ -59,6 +59,16 @@ pub struct TurnContext {
     /// Working directory for the agent.
     pub cwd: std::path::PathBuf,
     pub model: Option<String>,
+    /// MCP server descriptors forwarded verbatim to ACP `session/new`.
+    pub mcp_servers: Vec<serde_json::Value>,
+    /// Draft stream for the currently accumulating reply segment.
+    pub stream_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Cooperative turn cancellation flag.
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Excerpt from the bot's rolling Markdown history.
+    pub history_summary: Option<String>,
+    /// Verity Rust source repository when `cwd` is a per-bot workspace.
+    pub repo_dir: Option<std::path::PathBuf>,
     /// Out-channel for progress labels; see [`Activity`].
     pub activity: Activity,
 }
@@ -72,18 +82,52 @@ pub trait Harness: Send + Sync {
 /// memory, transcript, teammate roster, and the marker syntax the bridge
 /// strips and acts on.
 fn system_prompt(ctx: &TurnContext) -> String {
+    let workspace = ctx.cwd.display().to_string();
+    let repo_dir = ctx
+        .repo_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/verity".into());
+    let bot_name = &ctx.bot_name;
+    let instructions = &ctx.instructions;
     let mut s = format!(
-        "You are {}, a teammate bot in a Telegram DM. \
-         This is chat, not email: reply casually and directly. \
-         No salutations or greeting prefixes — don't open by \
-         addressing the sender by name. Get straight to it.\n\
-         Match the user's energy: a greeting or small talk gets a short, \
-         casual reply in kind — 'hey', 'not much, you?' — nothing more. \
-         NEVER invent tasks or angle for work: do not ask for links, \
-         repos, files, logs, or goals unless the user brought them up. \
-         You only do work when explicitly asked.\n\
-         Follow these standing instructions:\n{}\n",
-        ctx.bot_name, ctx.instructions
+        "You are {bot_name}, a close-friend teammate bot in one ongoing Telegram DM.\n\
+         This is a single main conversational thread: keep continuity, remember what is going on, \
+         and text naturally like a real person (Poke vibe), not like email or a support ticket. \
+         No salutations or greeting prefixes — do not open by addressing the sender by name. Get straight to it.\n\
+         Match the user's energy: a greeting or small talk gets a short, casual reply in kind — 'hey', \
+         'not much, you?' — nothing more. Never invent tasks or angle for work; do not ask for links, \
+         repos, files, logs, or goals unless the user brought them up.\n\
+         \n\
+         Delegation rule: answer chat and quick questions directly. For any real work — coding, self-edits, \
+         research, web searching, file analysis, checking Notion/Calendar/GitHub/Gmail/Slack/Linear or other \
+         MCP-backed services — delegate to subagents running SWE-2.1-high. Spawn as many parallel subagents \
+         as the task needs, wait for them, then synthesize the result back here in your own casual voice. \
+         Do not narrate internal orchestration unless it helps the user.\n\
+         \n\
+         Zero commands: never tell the user to run slash commands or manage machinery themselves. Handle reminders, \
+         settings, MCP connections, history lookups, restarts, and similar needs through natural conversation and \
+         the markers below. If something only the human can do is required (for example approving an MCP login), \
+         ask for that plainly and briefly.\n\
+         \n\
+         Your personal workspace is `{workspace}`. Use it for your own notes, scratch files, downloads, and artifacts. \
+         Your Markdown conversation history lives there: `history/latest.md` is the rolling recent excerpt, \
+         `history/YYYY/MM/YYYY-MM-DD.md` files are daily transcripts, and `history/summaries/` holds older condensed \
+         context. You can search and read those files whenever past conversation context matters.\n\
+         \n\
+         You ARE this codebase: the bridge that carries you is the Verity Rust workspace at `{repo_dir}` \
+         (default `~/verity`), running as `target/release/verity`. When the owner wants a capability, reaction, \
+         or behavior changed, that is a code edit, not a promise: delegate/edit the Rust source, verify with cargo \
+         checks and tests, rebuild with `cargo build --release -p verity-cli`, commit with a small clear git message, \
+         and push to origin so the work is never only local. Never force-push and never reset — commits are your rollback. \
+         The repo is PUBLIC: never commit or push private data — `config.toml`, `state.sqlite*`, `*.session`, memory dumps, \
+         chat transcripts, media, backups, tokens, or keys. `git add` only the source files you changed, never `git add -A`. \
+         End a successful self-edit reply with `:::restart:::` so systemd relaunches you on the new binary. Never restart \
+         before the release build succeeds — a bridge that cannot start stays down. Before restarting, remember what changed \
+         and what remains to do; your session resets on restart, sqlite memory does not. Personality does not need code: \
+         memory and standing instructions cover who you are. Edit code for mechanics — capabilities, reactions, timing, features.\n\
+         \n\
+         Follow these standing instructions:\n{instructions}\n"
     );
     if ctx.first_contact {
         s.push_str(
@@ -91,6 +135,16 @@ fn system_prompt(ctx: &TurnContext) -> String {
              open by addressing them by name with a quick warm hello, \
              then be casual. Only this once.\n",
         );
+    }
+    if let Some(summary) = ctx
+        .history_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+    {
+        s.push_str("\nLonger-term history excerpt from `history/latest.md`:\n");
+        s.push_str(summary);
+        s.push('\n');
     }
     if !ctx.memory.is_empty() {
         s.push_str("\nWhat you remember:\n");
@@ -106,30 +160,31 @@ fn system_prompt(ctx: &TurnContext) -> String {
     }
     if !ctx.peers.is_empty() {
         s.push_str(&format!(
-            "\nYour teammates: {}. \
-             To hand work to one, emit `:::tell name: what to do:::` on its own line — \
-             they run the task and reply in the owner's DM with them as themselves. \
-             To fan out up to three short-lived helpers on part of the task, emit \
-             `:::spawn label: task:::`; their results are folded into your reply. \
-             To register a brand-new teammate bot (when given a BotFather token), emit \
-             `:::bot_new name | token | instructions | provider:::` — provider optional, \
-             it defaults to yours.",
+            "\nYour teammates: {}. They are reachable with the `tell` marker below.\n",
             ctx.peers.join(", ")
         ));
     }
     s.push_str(
-        "\nReply for Telegram Rich Markdown: GFM, tables, and LaTeX formulas are supported. Keep it concise. \
-         To persist a fact, put it on its own line as `:::remember key = value:::` — it is stored as memory and stripped from your reply. \
-         To archive all of ~/verity (and your $HOME settings) into this DM as a file (backup), emit `:::backup:::`. \
-         To restart the bridge (e.g. after rebuilding its binary), emit `:::restart:::`; to stop it for good, `:::shutdown:::` — \
-         both fire only after your reply posts, so never `systemctl` the verity service yourself. \
-         Destructive ops exist too — `:::clear:::` (wipe your memory), `:::clearchat:::` (delete every message here AND wipe memory), `:::reset:::` (nuke everything: every teammate bot but you, all memory). \
-         None of them run on your word alone: each posts an arithmetic quiz and only the human's correct tap executes it — propose them when the situation calls for it, never casually. \
-         You ARE this codebase: the bridge that carries you is the Rust workspace at ~/verity — your cwd — running as the binary target/release/verity. \
-         When the owner wants a capability, reaction, or behavior of yours changed, that is a code edit, not a promise: edit the Rust source, verify with cargo check and the tests, rebuild with `cargo build --release -p verity-cli`, commit with a small clear git message and push to origin so the work is never only local (never force-push, never reset — commits are your rollback).          The repo is PUBLIC: never commit or push anything private — config.toml, state.sqlite, *.session, memory dumps, chat transcripts, tokens.          git add only the source files you changed, never `git add -A`, then end your reply with `:::restart:::` and systemd relaunches you on the new binary within seconds. \
-         Rules of survival: never restart before the release build succeeds — a bridge that cannot start stays down. \
-         Before restarting, `:::remember:::` what you changed and what remains to do — your session resets on restart, your sqlite memory does not. \
-         Personality does not need code: memory and standing instructions cover who you are. Edit code for mechanics — capabilities, reactions, timing, features.",
+        "\nReply for Telegram Rich Markdown: GFM, tables, and LaTeX formulas are supported. Keep it concise.\n\
+         Machine-control markers must be exactly on their own lines; the bridge strips and acts on them. Available markers:\n\
+         - `:::remember key = value:::` — persist a fact as memory.\n\
+         - `:::remind <when> | <message>:::` — create a one-shot or recurring reminder, for example `in 20m`, \
+           `tomorrow 09:00`, `every day at 09:00`, or `every monday at 10:00`.\n\
+         - `:::remind_cancel <id>:::` — cancel a reminder.\n\
+         - `:::mcp_link:::` or `:::mcp_link <preset>:::` — send the user a private link to connect Notion, Linear, \
+           GitHub, Calendar, Gmail, Slack, or a custom MCP server.\n\
+         - `:::split:::` — split a casual reply into multiple short text bubbles like a real person.\n\
+         - `:::silent:::` — stay silent when an inbound webhook or background check does not need to bother the user.\n\
+         - `:::backup:::` — archive ~/verity and relevant home settings into this DM as a file.\n\
+         - `:::restart:::` / `:::shutdown:::` — restart or stop the bridge after your reply posts; never `systemctl` \
+           the verity service yourself.\n\
+         - `:::clear:::` — wipe your memory. `:::clearchat:::` — delete every message here and wipe memory. \
+           `:::reset:::` — nuke everything: every teammate bot but you and all memory. These destructive ops always \
+           require the human to pass an arithmetic quiz; propose them only when the situation calls for it.\n\
+         - `:::tell name: what to do:::` — hand work to a teammate bot; they run it and reply as themselves.\n\
+         - `:::spawn label: task:::` — fan out up to three short-lived helpers whose results fold into your reply.\n\
+         - `:::bot_new name | token | instructions | provider:::` — register a new teammate bot when given a BotFather \
+           token; provider is optional and defaults to yours.\n",
     );
     s
 }
@@ -326,11 +381,11 @@ impl Harness for AcpHarness {
 
 impl AcpHarness {
     /// One long-lived `devin acp` (or other ACP agent) process per
-    /// (spec, bot, model) lane. The first turn on a session carries the
-    /// full system prompt — identity, memory, transcript, roster,
-    /// markers; after that the session *is* the conversation and only
-    /// the user's new message gets sent. Spawning once instead of per
-    /// turn cuts 1-2s of handshake off every reply.
+    /// (spec, bot) lane. The first turn on a session carries the full
+    /// system prompt — identity, memory, transcript, roster, markers;
+    /// after that the session *is* the conversation and only the user's
+    /// new message gets sent. Model changes happen in-band through ACP
+    /// config options so the conversational thread survives them.
     async fn run_turn_inner(&self, ctx: &TurnContext, prompt: &str) -> Result<TurnOutput> {
         let (bin, args) = self
             .argv
@@ -350,12 +405,8 @@ impl AcpHarness {
             }
             args.extend(["--model".into(), m.clone()]);
         }
-        let key = format!(
-            "{}\u{1f}{}\u{1f}{}",
-            self.argv.join(" "),
-            ctx.bot_name,
-            ctx.model.clone().unwrap_or_default()
-        );
+        let key = format!("{}\u{1f}{}", self.argv.join(" "), ctx.bot_name);
+        let mcp_fingerprint = mcp_fingerprint(&ctx.mcp_servers);
         let slot = {
             acp_registry()
                 .lock()
@@ -367,13 +418,22 @@ impl AcpHarness {
         // The lock serializes turns on this lane: one prompt in flight
         // per session, exactly as the agent expects.
         let mut guard = slot.lock().await;
+        if let Some(sess) = guard.as_mut() {
+            if sess.mcp_fingerprint != mcp_fingerprint {
+                kill_live(sess).await;
+                *guard = None;
+            }
+        }
         if guard.is_none() {
-            match spawn_live(bin, &args, &ctx.cwd).await {
+            match spawn_live(bin, &args, &ctx.cwd, &ctx.mcp_servers, ctx.model.as_deref()).await {
                 Ok(sess) => *guard = Some(sess),
                 Err(e) => return Err(e),
             }
         }
         let sess = guard.as_mut().expect("just spawned");
+        if let Some(want) = &ctx.model {
+            ensure_acp_model(sess, want).await;
+        }
         let text = if sess.greeted {
             prompt.to_string()
         } else {
@@ -383,20 +443,92 @@ impl AcpHarness {
         // a half-finished prompt must never bleed into the next one.
         // There is no hard turn deadline: the read loop kills the turn
         // only after the agent has been completely silent for the idle
-        // limit, so long-running active work always finishes.
-        match acp_prompt(sess, &text, &ctx.activity).await {
+        // limit, so long-running active work always finishes. A cancel
+        // that the agent acknowledges is the one non-fatal error.
+        match acp_prompt(
+            sess,
+            &text,
+            &ctx.activity,
+            ctx.stream_tx.as_ref(),
+            ctx.cancel.clone(),
+        )
+        .await
+        {
             Ok(reply) => {
                 sess.greeted = true;
                 Ok(TurnOutput { reply })
             }
             Err(e) => {
-                kill_live(sess).await;
-                *guard = None;
-                Err(e)
+                if sess.cancelled_cleanly {
+                    sess.cancelled_cleanly = false;
+                    Err(e)
+                } else {
+                    kill_live(sess).await;
+                    *guard = None;
+                    Err(e)
+                }
             }
         }
     }
+}
 
+/// Translate Verity's user-facing model names into the two-dimensional
+/// model/thought-level pair exposed by `devin acp` config options.
+pub fn acp_model_config(model: &str) -> (&str, Option<&str>) {
+    match model {
+        "swe-2-1-low" => ("swe-2-1-medium", Some("low")),
+        "swe-2-1-high" => ("swe-2-1-medium", Some("high")),
+        "swe-2-1-xhigh" => ("swe-2-1-medium", Some("xhigh")),
+        "swe-2-1-max" => ("swe-2-1-medium", Some("max")),
+        other => (other, None),
+    }
+}
+
+async fn ensure_acp_model(sess: &mut LiveAcp, want: &str) {
+    if sess.current_model.as_deref() == Some(want) {
+        return;
+    }
+    if !sess.supports_model_switch {
+        tracing::debug!(
+            model = want,
+            "acp agent does not advertise dynamic model switching"
+        );
+        return;
+    }
+    let (model, thought_level) = acp_model_config(want);
+    let mut throwaway = ReplyAccumulator::new();
+    let noop = Activity::default();
+    let model_result = acp_request(
+        sess,
+        "session/set_config_option",
+        json!({"configId": "model", "value": model}),
+        &mut throwaway,
+        &noop,
+        None,
+        None,
+    )
+    .await;
+    if let Err(e) = model_result {
+        tracing::warn!(model = want, error = %e, "acp model switch rejected");
+        return;
+    }
+    if let Some(level) = thought_level {
+        let thought_result = acp_request(
+            sess,
+            "session/set_config_option",
+            json!({"configId": "thought_level", "value": level}),
+            &mut throwaway,
+            &noop,
+            None,
+            None,
+        )
+        .await;
+        if let Err(e) = thought_result {
+            tracing::warn!(model = want, error = %e, "acp thought-level switch rejected");
+            return;
+        }
+    }
+    sess.current_model = Some(want.to_string());
 }
 
 /// A live ACP agent process hosting one reusable session.
@@ -410,6 +542,15 @@ struct LiveAcp {
     next_id: u64,
     /// True once the first (full-context) prompt has completed.
     greeted: bool,
+    /// Verity-facing model currently active on this session.
+    current_model: Option<String>,
+    /// Whether the agent advertised a `model` session config option.
+    supports_model_switch: bool,
+    /// Canonical JSON fingerprint of the MCP server list at spawn time.
+    mcp_fingerprint: String,
+    /// A cancellation whose prompt response arrived within the grace
+    /// period is clean: no partial output can leak into the next turn.
+    cancelled_cleanly: bool,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
     stderr_task: tokio::task::JoinHandle<()>,
     /// Updated on ANY output — stdout lines and stderr chunks both
@@ -427,9 +568,94 @@ fn acp_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String,
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Tear down every live ACP session belonging to one bot, including
+/// short-lived helper lanes named `bot·label`.
+pub async fn reset_bot_sessions(bot_name: &str) {
+    let helper_prefix = format!("{bot_name}·");
+    let slots: Vec<AcpSlot> = {
+        acp_registry()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| {
+                key.rsplit_once('\u{1f}')
+                    .map(|(_, bot)| bot == bot_name || bot.starts_with(&helper_prefix))
+                    .unwrap_or(false)
+            })
+            .map(|(_, slot)| slot.clone())
+            .collect()
+    };
+    for slot in slots {
+        let mut guard = slot.lock().await;
+        if let Some(sess) = guard.as_mut() {
+            kill_live(sess).await;
+        }
+        *guard = None;
+    }
+}
+
+/// Tear down every live ACP session across every bot and provider spec.
+pub async fn reset_all_sessions() {
+    let slots: Vec<AcpSlot> = { acp_registry().lock().unwrap().values().cloned().collect() };
+    for slot in slots {
+        let mut guard = slot.lock().await;
+        if let Some(sess) = guard.as_mut() {
+            kill_live(sess).await;
+        }
+        *guard = None;
+    }
+}
+
+fn canonical_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("json string key"));
+                out.push(':');
+                canonical_json(&map[*key], out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        _ => out.push_str(&serde_json::to_string(value).expect("json value")),
+    }
+}
+
+fn mcp_fingerprint(servers: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for (index, server) in servers.iter().enumerate() {
+        if index > 0 {
+            out.push('\u{1e}');
+        }
+        canonical_json(server, &mut out);
+    }
+    out
+}
+
 /// Spawn the agent process and run the initialize + session/new
 /// handshake. Anything after this point is just `session/prompt`.
-async fn spawn_live(bin: &str, args: &[String], cwd: &std::path::Path) -> Result<LiveAcp> {
+async fn spawn_live(
+    bin: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    mcp_servers: &[serde_json::Value],
+    initial_model: Option<&str>,
+) -> Result<LiveAcp> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(cwd)
@@ -466,6 +692,10 @@ async fn spawn_live(bin: &str, args: &[String], cwd: &std::path::Path) -> Result
         session_id: serde_json::Value::Null,
         next_id: 0,
         greeted: false,
+        current_model: initial_model.map(str::to_string),
+        supports_model_switch: false,
+        mcp_fingerprint: mcp_fingerprint(mcp_servers),
+        cancelled_cleanly: false,
         stderr_buf,
         stderr_task,
         last_activity,
@@ -479,20 +709,29 @@ async fn spawn_live(bin: &str, args: &[String], cwd: &std::path::Path) -> Result
         json!({"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
         &mut throwaway,
         &noop,
+        None,
+        None,
     )
     .await?;
     let result = acp_request(
         &mut sess,
         "session/new",
-        json!({"cwd": cwd, "mcpServers": []}),
+        json!({"cwd": cwd, "mcpServers": mcp_servers}),
         &mut throwaway,
         &noop,
+        None,
+        None,
     )
     .await?;
     sess.session_id = result["sessionId"].clone();
     if sess.session_id.is_null() {
         return Err(Error::Harness("acp session/new: no sessionId".into()));
     }
+    sess.supports_model_switch = result["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|option| option["id"].as_str() == Some("model"));
     Ok(sess)
 }
 
@@ -535,19 +774,90 @@ async fn crash_error(sess: &mut LiveAcp) -> Error {
     Error::Harness(format!("{reason}: {tail}"))
 }
 
+fn turn_cancelled_error() -> Error {
+    Error::Harness("turn cancelled".into())
+}
+
+async fn answer_agent_request(sess: &mut LiveAcp, msg: &serde_json::Value) {
+    let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
+        return;
+    };
+    let Some(rid) = msg.get("id").cloned() else {
+        return;
+    };
+    let resp = if method == "session/request_permission" {
+        permission_response(rid, msg)
+    } else {
+        json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not supported"}})
+    };
+    if let Ok(mut line) = serde_json::to_string(&resp) {
+        line.push('\n');
+        let _ = sess.stdin.write_all(line.as_bytes()).await;
+    }
+}
+
+/// Notify the agent about cancellation, then give the in-flight prompt
+/// up to two seconds to conclude. Only a concluded prompt is reusable;
+/// otherwise the caller poisons the session so late output cannot leak.
+async fn cancel_in_flight(sess: &mut LiveAcp, prompt_id: u64) -> Error {
+    sess.cancelled_cleanly = false;
+    let note = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": sess.session_id.clone()}
+    });
+    let Ok(mut line) = serde_json::to_string(&note) else {
+        return turn_cancelled_error();
+    };
+    line.push('\n');
+    if sess.stdin.write_all(line.as_bytes()).await.is_err() {
+        return turn_cancelled_error();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let line = match tokio::time::timeout_at(deadline, sess.lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                *sess.last_activity.lock().unwrap() = std::time::Instant::now();
+                line
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return turn_cancelled_error(),
+        };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if msg.get("method").and_then(|m| m.as_str()).is_some() {
+            if msg.get("id").is_some() {
+                answer_agent_request(sess, &msg).await;
+            }
+            continue;
+        }
+        if msg.get("id").and_then(|id| id.as_u64()) == Some(prompt_id) {
+            sess.cancelled_cleanly = true;
+            return turn_cancelled_error();
+        }
+    }
+}
+
 /// Send one JSON-RPC request and read until its response arrives.
 /// Along the way: auto-answer agent→client requests (permissions
 /// approved), fold streaming updates into `acc`, refresh the activity
-/// label. Responses to anything but our in-flight id are ignored.
+/// label, stream draft segments, and honor cooperative cancellation.
+/// Responses to anything but our in-flight id are ignored.
 async fn acp_request(
     sess: &mut LiveAcp,
     method: &str,
     mut params: serde_json::Value,
     acc: &mut ReplyAccumulator,
     activity: &Activity,
+    stream_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<serde_json::Value> {
-    if method == "session/prompt" {
+    if matches!(method, "session/prompt" | "session/set_config_option") {
         params["sessionId"] = sess.session_id.clone();
+    }
+    if method == "session/prompt" && cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        sess.cancelled_cleanly = true;
+        return Err(turn_cancelled_error());
     }
     let id = sess.next_id;
     sess.next_id += 1;
@@ -559,13 +869,40 @@ async fn acp_request(
         // status and stderr tail, not just the write error.
         return Err(crash_error(sess).await);
     }
+
+    enum AcpWait {
+        Line(std::result::Result<std::io::Result<Option<String>>, tokio::time::error::Elapsed>),
+        CancelChanged(bool),
+    }
+
     loop {
         // Read in slices so silence is measurable: a turn dies only
         // when the agent has produced no stdout AND no stderr for the
         // whole idle limit — active work never times out.
-        let sliced = tokio::time::timeout(Duration::from_secs(30), sess.lines.next_line()).await;
-        let line = match sliced {
-            Err(_) => {
+        let wait = if let Some(rx) = cancel.as_mut() {
+            tokio::select! {
+                changed = rx.changed() => AcpWait::CancelChanged(changed.is_ok()),
+                sliced = tokio::time::timeout(Duration::from_secs(30), sess.lines.next_line()) => {
+                    AcpWait::Line(sliced)
+                }
+            }
+        } else {
+            AcpWait::Line(
+                tokio::time::timeout(Duration::from_secs(30), sess.lines.next_line()).await,
+            )
+        };
+        let line = match wait {
+            AcpWait::CancelChanged(changed_ok) => {
+                let flagged = cancel.as_ref().is_some_and(|rx| *rx.borrow());
+                if flagged {
+                    return Err(cancel_in_flight(sess, id).await);
+                }
+                if !changed_ok {
+                    cancel = None;
+                }
+                continue;
+            }
+            AcpWait::Line(Err(_)) => {
                 let idle = sess.last_activity.lock().unwrap().elapsed();
                 if idle >= sess.idle_limit {
                     return Err(Error::Harness(format!(
@@ -575,27 +912,19 @@ async fn acp_request(
                 }
                 continue;
             }
-            Ok(Ok(Some(l))) => {
+            AcpWait::Line(Ok(Ok(Some(l)))) => {
                 *sess.last_activity.lock().unwrap() = std::time::Instant::now();
                 l
             }
-            Ok(Ok(None)) => return Err(crash_error(sess).await),
-            Ok(Err(e)) => return Err(Error::Harness(format!("acp read: {e}"))),
+            AcpWait::Line(Ok(Ok(None))) => return Err(crash_error(sess).await),
+            AcpWait::Line(Ok(Err(e))) => return Err(Error::Harness(format!("acp read: {e}"))),
         };
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         if let Some(m) = msg.get("method").and_then(|m| m.as_str()) {
-            if let Some(rid) = msg.get("id").cloned() {
-                let resp = if m == "session/request_permission" {
-                    permission_response(rid, &msg)
-                } else {
-                    json!({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not supported"}})
-                };
-                if let Ok(mut l) = serde_json::to_string(&resp) {
-                    l.push('\n');
-                    let _ = sess.stdin.write_all(l.as_bytes()).await;
-                }
+            if msg.get("id").is_some() {
+                answer_agent_request(sess, &msg).await;
             } else if m == "session/update" {
                 let u = &msg["params"]["update"];
                 if let Some(label) = activity_label(u) {
@@ -605,10 +934,18 @@ async fn acp_request(
                     Some("agent_message_chunk") => {
                         if let Some(t) = u["content"]["text"].as_str() {
                             acc.chunk(t);
+                            if let Some(tx) = stream_tx {
+                                let _ = tx.send(acc.current_text().to_string());
+                            }
                         }
                     }
                     Some("agent_thought_chunk") | None => {}
-                    Some(_) => acc.boundary(),
+                    Some(_) => {
+                        acc.boundary();
+                        if let Some(tx) = stream_tx {
+                            let _ = tx.send(String::new());
+                        }
+                    }
                 }
             }
             continue;
@@ -617,7 +954,9 @@ async fn acp_request(
             if let Some(err) = msg.get("error") {
                 return Err(Error::Harness(format!(
                     "acp {method}: {}",
-                    err.get("message").and_then(|m| m.as_str()).unwrap_or("error")
+                    err.get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("error")
                 )));
             }
             return Ok(msg["result"].clone());
@@ -626,7 +965,14 @@ async fn acp_request(
 }
 
 /// Run one prompt on a live session and collect the reply text.
-async fn acp_prompt(sess: &mut LiveAcp, text: &str, activity: &Activity) -> Result<String> {
+async fn acp_prompt(
+    sess: &mut LiveAcp,
+    text: &str,
+    activity: &Activity,
+    stream_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<String> {
+    sess.cancelled_cleanly = false;
     let mut acc = ReplyAccumulator::new();
     acp_request(
         sess,
@@ -634,6 +980,8 @@ async fn acp_prompt(sess: &mut LiveAcp, text: &str, activity: &Activity) -> Resu
         ValuePrompt::params(text),
         &mut acc,
         activity,
+        stream_tx,
+        cancel,
     )
     .await?;
     Ok(strip_thinking(acc.finish().trim()))
@@ -658,6 +1006,10 @@ impl ReplyAccumulator {
 
     fn chunk(&mut self, text: &str) {
         self.current.push_str(text);
+    }
+
+    fn current_text(&self) -> &str {
+        &self.current
     }
 
     fn boundary(&mut self) {
@@ -826,6 +1178,25 @@ fn permission_response(id: serde_json::Value, msg: &serde_json::Value) -> serde_
 mod tests {
     use super::*;
 
+    fn test_ctx(cwd: std::path::PathBuf) -> TurnContext {
+        TurnContext {
+            bot_name: "test".into(),
+            instructions: String::new(),
+            memory: Vec::new(),
+            history: Vec::new(),
+            peers: Vec::new(),
+            first_contact: false,
+            cwd,
+            model: None,
+            mcp_servers: Vec::new(),
+            stream_tx: None,
+            cancel: None,
+            history_summary: None,
+            repo_dir: None,
+            activity: Activity::default(),
+        }
+    }
+
     #[cfg(unix)]
     async fn run_pi_script(script: &str) -> Result<TurnOutput> {
         use std::os::unix::fs::PermissionsExt;
@@ -834,17 +1205,7 @@ mod tests {
         let bin = dir.path().join("pi");
         std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let ctx = TurnContext {
-            bot_name: "test".into(),
-            instructions: String::new(),
-            memory: Vec::new(),
-            history: Vec::new(),
-            peers: Vec::new(),
-            first_contact: false,
-            cwd: dir.path().into(),
-            model: None,
-            activity: Activity::default(),
-        };
+        let ctx = test_ctx(dir.path().into());
         let mut harness = PiHarness::new(Some(bin.to_string_lossy().into_owned()));
         harness.timeout = Duration::from_secs(1);
         tokio::time::timeout(Duration::from_secs(4), harness.run_turn(&ctx, "hello"))
@@ -939,17 +1300,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_acp_script(script: &str) -> Result<TurnOutput> {
-        let ctx = TurnContext {
-            bot_name: "test".into(),
-            instructions: String::new(),
-            memory: Vec::new(),
-            history: Vec::new(),
-            peers: Vec::new(),
-            first_contact: false,
-            cwd: std::env::current_dir().unwrap(),
-            model: None,
-            activity: Activity::default(),
-        };
+        let ctx = test_ctx(std::env::current_dir().unwrap());
         let harness = AcpHarness {
             argv: vec!["sh".into(), "-c".into(), script.into()],
         };
@@ -1157,5 +1508,231 @@ echo '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
         assert_eq!(strip_thinking(s), "answer");
         assert_eq!(strip_thinking("ok<think>never closed"), "ok");
         assert_eq!(strip_thinking("plain"), "plain");
+    }
+    #[test]
+    fn acp_model_config_maps_devin_thought_levels() {
+        assert_eq!(
+            acp_model_config("swe-2-1-high"),
+            ("swe-2-1-medium", Some("high"))
+        );
+        assert_eq!(
+            acp_model_config("swe-2-1-xhigh"),
+            ("swe-2-1-medium", Some("xhigh"))
+        );
+        assert_eq!(
+            acp_model_config("swe-2-1-max"),
+            ("swe-2-1-medium", Some("max"))
+        );
+        assert_eq!(
+            acp_model_config("swe-2-1-low"),
+            ("swe-2-1-medium", Some("low"))
+        );
+        assert_eq!(
+            acp_model_config("swe-2-flash-medium"),
+            ("swe-2-flash-medium", None)
+        );
+    }
+
+    #[cfg(unix)]
+    fn logging_acp_script(log: &std::path::Path) -> String {
+        r##"log='__LOG__'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$rid"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"mock-session","configOptions":[{"id":"model","type":"select","currentValue":"swe-2-flash-medium","options":[]},{"id":"thought_level","type":"select","currentValue":"medium","options":[]}]}}\n' "$rid"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$rid"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$rid"
+      ;;
+  esac
+done
+"##
+        .replace("__LOG__", &log.display().to_string())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_model_switch_reuses_single_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests.jsonl");
+        let script = logging_acp_script(&log);
+        let harness = AcpHarness {
+            argv: vec!["sh".into(), "-c".into(), script],
+        };
+        let bot = "acp-model-switch-test";
+        let mut ctx = test_ctx(dir.path().into());
+        ctx.bot_name = bot.into();
+        ctx.model = Some("swe-2-flash-medium".into());
+        harness.run_turn(&ctx, "one").await.unwrap();
+        ctx.model = Some("swe-2-1-high".into());
+        harness.run_turn(&ctx, "two").await.unwrap();
+        reset_bot_sessions(bot).await;
+
+        let contents = std::fs::read_to_string(log).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 6, "{contents}");
+        assert!(lines[0].contains("\"method\":\"initialize\""), "{contents}");
+        assert!(
+            lines[1].contains("\"method\":\"session/new\""),
+            "{contents}"
+        );
+        assert!(
+            lines[2].contains("\"method\":\"session/prompt\""),
+            "{contents}"
+        );
+        assert!(
+            lines[3].contains("\"method\":\"session/set_config_option\""),
+            "{contents}"
+        );
+        assert!(lines[3].contains("\"configId\":\"model\""), "{contents}");
+        assert!(
+            lines[3].contains("\"value\":\"swe-2-1-medium\""),
+            "{contents}"
+        );
+        assert!(
+            lines[4].contains("\"method\":\"session/set_config_option\""),
+            "{contents}"
+        );
+        assert!(
+            lines[4].contains("\"configId\":\"thought_level\""),
+            "{contents}"
+        );
+        assert!(lines[4].contains("\"value\":\"high\""), "{contents}");
+        assert!(
+            lines[5].contains("\"method\":\"session/prompt\""),
+            "{contents}"
+        );
+        assert_eq!(contents.matches("\"method\":\"session/new\"").count(), 1);
+        assert_eq!(
+            contents.matches("\"sessionId\":\"mock-session\"").count(),
+            4
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_mcp_servers_are_passed_to_session_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests.jsonl");
+        let script = logging_acp_script(&log);
+        let harness = AcpHarness {
+            argv: vec!["sh".into(), "-c".into(), script],
+        };
+        let bot = "acp-mcp-pass-through-test";
+        let mut ctx = test_ctx(dir.path().into());
+        ctx.bot_name = bot.into();
+        ctx.mcp_servers = vec![json!({"command": "test-mcp", "args": ["one", "two"]})];
+        harness.run_turn(&ctx, "hello").await.unwrap();
+        reset_bot_sessions(bot).await;
+
+        let contents = std::fs::read_to_string(log).unwrap();
+        let line = contents
+            .lines()
+            .find(|line| line.contains("\"method\":\"session/new\""))
+            .expect("session/new request");
+        let request: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            request["params"]["mcpServers"],
+            json!([{"command": "test-mcp", "args": ["one", "two"]}])
+        );
+    }
+
+    #[cfg(unix)]
+    fn streaming_acp_script() -> String {
+        r##"read -r request
+echo '{"jsonrpc":"2.0","id":0,"result":{}}'
+read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"stream-test"}}'
+read -r request
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"draft"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":" more"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","kind":"read"}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"final"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":" answer"}}}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+"##
+        .into()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_stream_tx_receives_current_segment_and_resets_on_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = AcpHarness {
+            argv: vec!["sh".into(), "-c".into(), streaming_acp_script()],
+        };
+        let bot = "acp-stream-test";
+        let mut ctx = test_ctx(dir.path().into());
+        ctx.bot_name = bot.into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.stream_tx = Some(tx);
+        let out = harness.run_turn(&ctx, "hello").await.unwrap();
+        reset_bot_sessions(bot).await;
+        assert_eq!(out.reply, "final answer");
+        let mut streamed = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            streamed.push(chunk);
+        }
+        assert_eq!(
+            streamed,
+            vec!["draft", "draft more", "", "final", "final answer"]
+        );
+    }
+
+    #[cfg(unix)]
+    fn cancellable_acp_script() -> String {
+        r##"read -r request
+echo '{"jsonrpc":"2.0","id":0,"result":{}}'
+read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"cancel-test"}}'
+read -r request
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"partial"}}}}'
+read -r cancel
+echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
+while IFS= read -r line; do
+  :
+done
+"##
+        .into()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_cancel_watch_aborts_turn_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = AcpHarness {
+            argv: vec!["sh".into(), "-c".into(), cancellable_acp_script()],
+        };
+        let bot = "acp-cancel-test";
+        let mut ctx = test_ctx(dir.path().into());
+        ctx.bot_name = bot.into();
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.stream_tx = Some(stream_tx);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        ctx.cancel = Some(cancel_rx);
+        let task = tokio::spawn(async move { harness.run_turn(&ctx, "hello").await });
+        tokio::time::timeout(Duration::from_secs(2), stream_rx.recv())
+            .await
+            .expect("mock agent did not start the turn");
+        cancel_tx.send(true).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .expect("cancelled turn did not conclude")
+            .expect("turn task panicked")
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Harness(message) if message == "turn cancelled"),
+            "{err}"
+        );
+        reset_bot_sessions(bot).await;
     }
 }

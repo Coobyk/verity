@@ -8,10 +8,14 @@ machine, one owner — DMs from anyone else are ignored.
 ## Workspace layout
 
 - `crates/verity-core` — all machinery: `bridge.rs` (runtime: polling,
-  turns), `mtproto.rs` (user-side session), `botapi.rs` (Bot API),
-  `harness.rs` (echo/pi/ACP providers), `store.rs` (sqlite), `config.rs`
-  (config + settings keys), `desktop.rs` (shared GUI backend),
-  `backup.rs`, `api.rs` (optional mobile JSON API)
+  turn orchestration), `turn_coord.rs` (per-bot turn/reply timing),
+  `harness.rs` (echo/pi/ACP providers), `history.rs` (Markdown history
+  and auto-compaction), `reminders.rs` (unified reminders), `mcp.rs`
+  (MCP connect-link plumbing), `voice.rs` (incoming voice-note CPU
+  transcription), `mtproto.rs` (user-side session), `botapi.rs` (Bot
+  API), `store.rs` (sqlite), `config.rs` (config + settings keys),
+  `desktop.rs` (shared GUI backend), `backup.rs`, `api.rs` (mobile JSON
+  API + webhooks/MCP endpoints), `supervisor.rs`, `deathwatch.rs`
 - `crates/verity-cli` — the `verity` binary: setup wizard, settings,
   serve, supervise, bot management
 - `crates/verity-gui` — Rune desktop app; `worker.rs` is a thin adapter
@@ -34,9 +38,10 @@ used to carry drifting copies).
 ## Privacy boundary (the repo is PUBLIC)
 
 - Private data lives in the checkout by design — `config.toml`,
-  `state.sqlite*`, `*.session`, `deaths/`, `media/`, backup staging
-  (`*.part`, `*.7z`) — and must NEVER be committed or pushed. It is
-  gitignored; do not `git add -f` or `git add -A` around that.
+  `mcp.json`, `state.sqlite*`, `*.session`, `deaths/`, `media/`,
+  `history/`, `bots/`, `models/`, backup staging (`*.part`, `*.7z`) —
+  and must NEVER be committed or pushed. It is gitignored; do not
+  `git add -f` or `git add -A` around that.
 - Mechanical backstop: tracked `hooks/pre-push` refuses pushes
   containing those files or token/key-shaped content. It activates
   with `git config core.hooksPath hooks` (done on this machine; fresh
@@ -44,11 +49,46 @@ used to carry drifting copies).
 
 ## Architecture rules that matter
 
-- **ACP sessions are persistent.** `harness.rs` keeps one `devin acp`
-  process per (spec, bot, model) lane and reuses its session. The first
-  turn carries the full system prompt; later turns send only the new
-  user message. Errors/timeouts poison the session so it respawns with
-  full context. Don't reintroduce per-turn spawns.
+- **Single persistent ACP session per bot** (`(spec, bot)`). `harness.rs`
+  keeps one `devin acp` process per bot lane and reuses its session. Model
+  switches happen dynamically over ACP `session/set_config_option`
+  (`swe-2-1-high` maps to `model = "swe-2-1-medium"` +
+  `thought_level = "high"`). The first turn carries the full system prompt;
+  later turns send only the new user message. Errors/timeouts poison the
+  session so it respawns with full context. Don't reintroduce per-turn
+  spawns or per-model lanes.
+- **One main conversational thread + SWE-2.1-high subagents.** The main
+  thread chats naturally and keeps full continuity; all real work —
+  coding, self-edits, Notion/MCP queries, web research, file work — is
+  delegated to parallel **SWE-2.1-high** subagents. Don't turn the owner's
+  DM into a raw coding transcript.
+- **Zero visible slash commands.** Bots call `deleteMyCommands` on boot;
+  only hidden dev commands exist (`/reset`, `/clear`, `/backup`,
+  `/settings`, `/set`). Never tell the owner to type commands when a
+  natural chat interaction can handle it.
+- **Markdown history.** `bots/<slug>/history/` holds `latest.md`, daily
+  files at `YYYY/MM/YYYY-MM-DD.md`, weekly summaries at
+  `summaries/YYYY-Www.md`, and monthly summaries at `summaries/<month>.md`.
+  History is searchable and auto-compacted; don't replace it with
+  sqlite-only memory or unbounded prompt transcripts.
+- **3-retry crash limit + SWE-2.1-high crash watcher.** The supervisor
+  retries a crashing bridge 3 times, then declares it dead and runs
+  SWE-2.1-high (with subagents) to write a death report and DM it to the
+  owner. Keep reports in `deaths/` actionable and private.
+- **Per-bot workspace folders.** Bot turns run in `~/verity/bots/<slug>/`;
+  the self-edit repo stays at `~/verity`. Scratch work belongs in the bot
+  workspace; Verity behavior changes belong in the public repo and follow
+  the privacy boundary.
+- **Dynamic reply timing.** The first message gets a 0s delay. If another
+  message lands while a reply is generating (before it is sent), cancel the
+  unsent draft and wait 5s — 10s when the owner is actively typing or
+  composing a draft — so bursty texts become one natural answer.
+- **Telegram-native capabilities.** Native streaming is configurable via
+  `stream_replies = off | draft | rich_draft`; `:::split:::` sends one reply
+  as multiple bubbles; incoming voice notes get CPU transcription (incoming
+  only); webhooks arrive as `POST /api/webhook[/:bot]`; MCP connections use
+  the connect-link UI (`/connect?t=...`); reminders are unified behind
+  `:::remind:::`.
 - **Crash error contract**: harness errors must include exit status +
   last 200 chars of stderr (bounded) — tests enforce exact formatting.
 - **No hard turn deadline**: ACP turns die only after `VERITY_TURN_TIMEOUT`
@@ -57,7 +97,7 @@ used to carry drifting copies).
 - **Pending turns**: every incoming message is written to sqlite before
   the turn starts; on boot the bridge re-runs leftovers. Keep it so.
 - **Models are free-tier only** unless the user explicitly says
-  otherwise: work lane default `swe-2-1-high`, chat lane
+  otherwise: work/subagent default `swe-2-1-high`, chat default
   `swe-2-flash-medium` (fast-lane heuristic `quick_prompt` in bridge.rs
   decides). Never default to lightning/paid variants.
 - **Settings keys** live once in `verity_core::config::SETTINGS`; the
@@ -65,19 +105,20 @@ used to carry drifting copies).
   GUI settings screen all edit through `Config::get/set` — add new keys
   there, not ad-hoc.
 - **Markers**: agent replies may carry `:::…:::` markers the bridge
-  strips and acts on (remember, send, quiz, backup, tell). Reply text is
-  Telegram Rich Markdown.
+  strips and acts on (remember, send, quiz, backup, tell, remind, split).
+  Reply text is Telegram Rich Markdown.
 - First bot is always the zero-question default `Verity` in the setup
   wizard; customization prompts are for additional bots only.
 
 ## Work-mode delegation
 
-- Agents running work turns (the `devin acp` harness reading this file)
-  are welcome — encouraged — to spawn as many subagents as a task needs,
-  in parallel where independent. Use **SWE-2.1-high** for substantial
-  work and swe-2-flash only for trivial lookups.
-- Chat turns (small talk, quick questions) should just answer directly;
-  delegation is for real work.
+- The main conversational thread answers small talk and quick questions
+  directly. Real work is delegated to parallel **SWE-2.1-high** subagents;
+  those agents are welcome — encouraged — to spawn further subagents as a
+  task needs, in parallel where independent. Use swe-2-flash only for
+  trivial lookups.
+- Keep the user-facing reply chat-casual while work runs; don't paste
+  delegate transcripts into the DM unless the owner asks.
 
 ## Conventions
 

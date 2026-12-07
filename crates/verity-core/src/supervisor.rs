@@ -10,17 +10,24 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, Command};
 use tracing::{info, warn};
 
-use crate::{liveness, Result};
+use crate::{deathwatch, liveness, Error, Result};
 
 const HEARTBEAT_CHECK: Duration = Duration::from_secs(10);
 const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
+const STDERR_CAPTURE_LIMIT: usize = 16 * 1024;
+
+/// Unexpected short-lived serve children are retried twice; the third
+/// consecutive crash is fatal to the supervisor and produces a death report.
+pub const MAX_CRASH_RETRIES: u32 = 3;
 
 /// Portable supervisor knobs. `serve_args` are appended after `serve` —
 /// normally `--echo` and/or `--no-context`.
@@ -30,22 +37,25 @@ pub struct Options {
     pub self_update_every: Option<Duration>,
 }
 
-/// Run the serve child until Ctrl-C or `:::shutdown:::`. Never returns for
-/// ordinary child exits — those are exactly what gets restarted.
+/// Run the serve child until Ctrl-C, `:::shutdown:::`, or the crash limit.
+/// Ordinary child exits are restarted until they form a short-lived crash
+/// loop; three consecutive short-lived crashes are evidence that blind
+/// retries are only hiding a fatal bug.
 pub async fn run(opts: Options) -> Result<()> {
     if let Some(every) = opts.self_update_every {
         spawn_self_update(every);
     }
 
     let mut backoff = RESTART_MIN;
+    let mut consecutive_crashes = 0_u32;
     loop {
         if liveness::asleep_path().exists() {
             println!("asleep flag set — supervisor staying down");
             return Ok(());
         }
 
-        let mut child = spawn_serve(&opts.serve_args)?;
-        let pid = child.id();
+        let mut spawned = spawn_serve(&opts.serve_args)?;
+        let pid = spawned.child.id();
         let started = Instant::now();
         info!(pid, "serve child started");
 
@@ -59,33 +69,33 @@ pub async fn run(opts: Options) -> Result<()> {
         let mut intentional_recycle = false;
         loop {
             tokio::select! {
-                s = child.wait() => {
+                s = spawned.child.wait() => {
                     status = Some(s?);
                     break;
                 }
                 _ = tokio::signal::ctrl_c() => {
                     operator_stop = true;
-                    let _ = child.kill().await;
+                    let _ = spawned.child.kill().await;
                     break;
                 }
                 _ = check.tick() => {
                     if liveness::take_restart_request() {
                         info!("restart requested — recycling serve child");
                         intentional_recycle = true;
-                        let _ = child.kill().await;
+                        let _ = spawned.child.kill().await;
                         break;
                     }
                     if liveness::asleep_path().exists() {
                         info!("asleep flag appeared — stopping serve child");
                         intentional_recycle = true;
-                        let _ = child.kill().await;
+                        let _ = spawned.child.kill().await;
                         break;
                     }
                     if started.elapsed() > liveness::STALE_AFTER
                         && heartbeat_stale_for(pid, liveness::STALE_AFTER)
                     {
                         warn!(pid, "serve heartbeat stale — killing wedged child");
-                        let _ = child.kill().await;
+                        let _ = spawned.child.kill().await;
                         break;
                     }
                 }
@@ -95,38 +105,125 @@ pub async fn run(opts: Options) -> Result<()> {
         // Reap the child when the select branch was a signal/maintenance
         // restart rather than the child's own exit.
         if status.is_none() {
-            status = child.wait().await.ok();
+            status = spawned.child.wait().await.ok();
         }
         if operator_stop {
+            stop_stderr_capture(spawned.stderr_task).await;
             println!("supervisor stopping");
             return Ok(());
         }
         if liveness::asleep_path().exists() {
+            stop_stderr_capture(spawned.stderr_task).await;
             println!("asleep flag set — supervisor staying down");
             return Ok(());
         }
 
+        // Give the pipe drainer a brief grace period after process death;
+        // detached grandchildren can hold the pipe open forever, so there is
+        // no useful EOF to await. What is already in the ring is the tail.
+        stop_stderr_capture(spawned.stderr_task).await;
+        let stderr_tail = spawned.stderr_tail.string();
+
         let uptime = started.elapsed();
+        consecutive_crashes =
+            next_consecutive_crashes(consecutive_crashes, uptime, intentional_recycle);
         backoff = if intentional_recycle {
             RESTART_MIN
         } else {
             next_backoff(backoff, uptime)
         };
+        let crash_limit_reached = consecutive_crashes >= MAX_CRASH_RETRIES;
         match status {
             Some(s) => {
-                warn!(status = %s, uptime_s = uptime.as_secs(), backoff_s = backoff.as_secs(), "serve child exited; restarting")
+                if crash_limit_reached {
+                    warn!(status = %s, uptime_s = uptime.as_secs(), attempts = consecutive_crashes, "serve child crash limit reached")
+                } else {
+                    warn!(status = %s, uptime_s = uptime.as_secs(), backoff_s = backoff.as_secs(), attempts = consecutive_crashes, "serve child exited; restarting")
+                }
             }
-            None => warn!(
-                uptime_s = uptime.as_secs(),
-                backoff_s = backoff.as_secs(),
-                "serve child status unknown; restarting"
-            ),
+            None => {
+                if crash_limit_reached {
+                    warn!(
+                        uptime_s = uptime.as_secs(),
+                        attempts = consecutive_crashes,
+                        "serve child status unknown; crash limit reached"
+                    )
+                } else {
+                    warn!(
+                        uptime_s = uptime.as_secs(),
+                        backoff_s = backoff.as_secs(),
+                        attempts = consecutive_crashes,
+                        "serve child status unknown; restarting"
+                    )
+                }
+            }
         }
+
+        if crash_limit_reached {
+            let ctx = collect_crash_context(
+                consecutive_crashes,
+                status
+                    .as_ref()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                uptime,
+                stderr_tail,
+            )
+            .await;
+            if let Err(e) = deathwatch::write_and_send_crash_report(&ctx).await {
+                warn!(error = %e, "could not write/send crash report");
+            }
+            let asleep_result = write_crash_limit_asleep();
+            let mut message = format!(
+                "serve child crashed {consecutive_crashes} consecutive times; supervisor stopping after death report"
+            );
+            if let Err(e) = asleep_result {
+                message.push_str(&format!("; could not write asleep flag: {e}"));
+            }
+            return Err(Error::Other(message));
+        }
+
         tokio::time::sleep(backoff).await;
     }
 }
 
-fn spawn_serve(serve_args: &[String]) -> Result<Child> {
+#[derive(Clone, Default)]
+struct StderrTail {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StderrTail {
+    fn push_line(&self, line: &str) {
+        let mut buf = self.bytes.lock().unwrap();
+        push_capped(&mut buf, line.as_bytes(), STDERR_CAPTURE_LIMIT);
+        push_capped(&mut buf, b"\n", STDERR_CAPTURE_LIMIT);
+    }
+
+    fn string(&self) -> String {
+        String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+    }
+}
+
+fn push_capped(buf: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+    if bytes.len() >= cap {
+        buf.clear();
+        buf.extend_from_slice(&bytes[bytes.len() - cap..]);
+        return;
+    }
+    let overflow = buf.len().saturating_add(bytes.len()).saturating_sub(cap);
+    if overflow > 0 {
+        buf.drain(..overflow.min(buf.len()));
+    }
+    buf.extend_from_slice(bytes);
+}
+
+struct SpawnedServe {
+    child: Child,
+    stderr_tail: StderrTail,
+    stderr_task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_serve(serve_args: &[String]) -> Result<SpawnedServe> {
     // VERITY_SERVE_BIN matters for self-updating installs: the supervisor
     // can itself be a copy outside target/, while every serve child comes
     // from the freshly rebuilt release binary. Windows especially needs
@@ -141,8 +238,102 @@ fn spawn_serve(serve_args: &[String]) -> Result<Child> {
     cmd.arg("serve")
         .args(serve_args)
         .stdin(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    Ok(cmd.spawn()?)
+    let mut child = cmd.spawn()?;
+    let stderr_tail = StderrTail::default();
+    let stderr_task = match child.stderr.take() {
+        Some(stderr) => spawn_stderr_forwarder(stderr, stderr_tail.clone()),
+        None => tokio::spawn(async {}),
+    };
+    Ok(SpawnedServe {
+        child,
+        stderr_tail,
+        stderr_task,
+    })
+}
+
+fn spawn_stderr_forwarder(stderr: ChildStderr, capture: StderrTail) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut supervisor_stderr = tokio::io::stderr();
+        while let Ok(Some(line)) = lines.next_line().await {
+            capture.push_line(&line);
+            // Keep live logs visible in journald/the terminal exactly as
+            // lines arrive. A closed supervisor stderr must not stop capture.
+            let mut forwarded = line.into_bytes();
+            forwarded.push(b'\n');
+            let _ = supervisor_stderr.write_all(&forwarded).await;
+            let _ = supervisor_stderr.flush().await;
+        }
+    })
+}
+
+async fn stop_stderr_capture(task: tokio::task::JoinHandle<()>) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    task.abort();
+}
+
+fn write_crash_limit_asleep() -> Result<()> {
+    let path = liveness::asleep_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, "crash-limit\n")?;
+    Ok(())
+}
+
+async fn collect_crash_context(
+    attempts: u32,
+    exit_status: String,
+    uptime: Duration,
+    stderr_tail: String,
+) -> deathwatch::CrashContext {
+    deathwatch::CrashContext {
+        reason: "crash-limit".into(),
+        attempts,
+        exit_status,
+        uptime_secs: uptime.as_secs(),
+        stderr_tail,
+        git_summary: git_summary().await,
+        journal_tail: journal_tail().await,
+    }
+}
+
+async fn command_output_best_effort(program: &str, args: &[&str]) -> String {
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(program).args(args).output(),
+    )
+    .await;
+    match output {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            match (stdout.is_empty(), stderr.is_empty()) {
+                (false, false) => format!("{stdout}\n{stderr}"),
+                (false, true) => stdout,
+                (true, false) => stderr,
+                (true, true) => format!("(no output; status {})", out.status),
+            }
+        }
+        Ok(Err(e)) => format!("(unavailable: {e})"),
+        Err(_) => "(unavailable: command timed out)".into(),
+    }
+}
+
+async fn git_summary() -> String {
+    let log = command_output_best_effort("git", &["log", "-n", "5", "--stat"]).await;
+    let status = command_output_best_effort("git", &["status", "--short"]).await;
+    format!("$ git log -n 5 --stat\n{log}\n\n$ git status --short\n{status}")
+}
+
+async fn journal_tail() -> String {
+    command_output_best_effort(
+        "journalctl",
+        &["--user", "-u", "verity.service", "-n", "80", "--no-pager"],
+    )
+    .await
 }
 
 fn spawn_self_update(every: Duration) {
@@ -212,6 +403,18 @@ fn next_backoff(previous: Duration, uptime: Duration) -> Duration {
         RESTART_MIN
     } else {
         (previous * 2).min(RESTART_MAX)
+    }
+}
+
+/// Count only short-lived unexpected failures as part of a crash loop. A
+/// child healthy for `STABLE_AFTER` has proven the binary can run, and an
+/// intentional recycle (`:::restart:::`, self-update, operator asleep flag)
+/// is not a crash at all.
+fn next_consecutive_crashes(current: u32, uptime: Duration, intentional_recycle: bool) -> u32 {
+    if intentional_recycle || uptime >= STABLE_AFTER {
+        0
+    } else {
+        current.saturating_add(1)
     }
 }
 
@@ -295,5 +498,96 @@ mod tests {
             RESTART_MAX
         );
         assert_eq!(next_backoff(RESTART_MAX, STABLE_AFTER), RESTART_MIN);
+    }
+
+    #[test]
+    fn crash_limit_is_three_consecutive_crashes() {
+        assert_eq!(MAX_CRASH_RETRIES, 3);
+        let first = next_consecutive_crashes(0, Duration::from_secs(2), false);
+        let second = next_consecutive_crashes(first, Duration::from_secs(2), false);
+        let third = next_consecutive_crashes(second, Duration::from_secs(2), false);
+        assert_eq!((first, second, third), (1, 2, 3));
+        assert!(third >= MAX_CRASH_RETRIES);
+        assert!(second < MAX_CRASH_RETRIES);
+    }
+
+    #[test]
+    fn crash_counter_resets_after_stable_uptime() {
+        assert_eq!(
+            next_consecutive_crashes(2, STABLE_AFTER, false),
+            0,
+            "stable child is not part of a crash loop"
+        );
+        assert_eq!(
+            next_consecutive_crashes(2, STABLE_AFTER + Duration::from_secs(1), false),
+            0
+        );
+    }
+
+    #[test]
+    fn crash_counter_resets_for_intentional_recycle() {
+        assert_eq!(next_consecutive_crashes(2, Duration::from_secs(2), true), 0);
+    }
+
+    #[test]
+    fn crash_counter_increments_only_short_unexpected_failures() {
+        assert_eq!(
+            next_consecutive_crashes(0, STABLE_AFTER - Duration::from_millis(1), false),
+            1
+        );
+        assert_eq!(
+            next_consecutive_crashes(u32::MAX, Duration::from_secs(1), false),
+            u32::MAX,
+            "counter saturates rather than wrapping"
+        );
+    }
+
+    #[test]
+    fn stderr_tail_is_bounded_to_newest_bytes() {
+        let tail = StderrTail::default();
+        tail.push_line(&"x".repeat(STDERR_CAPTURE_LIMIT));
+        tail.push_line(&"y".repeat(STDERR_CAPTURE_LIMIT));
+        tail.push_line("tail");
+        let captured = tail.string();
+        assert!(captured.len() <= STDERR_CAPTURE_LIMIT);
+        assert!(captured.ends_with("tail\n"));
+        assert!(captured.starts_with('y'));
+        assert!(!captured.contains('x'));
+    }
+
+    #[test]
+    fn stderr_tail_preserves_short_lines_in_order() {
+        let tail = StderrTail::default();
+        tail.push_line("first");
+        tail.push_line("second");
+        assert_eq!(tail.string(), "first\nsecond\n");
+    }
+
+    #[test]
+    fn capped_buffer_handles_insertions_larger_than_capacity() {
+        let mut buf = Vec::new();
+        push_capped(&mut buf, b"abc", 4);
+        push_capped(&mut buf, b"defghij", 4);
+        assert_eq!(buf, b"ghij");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_forwarder_captures_final_line_and_eof() {
+        let mut child = Command::new("sh")
+            .args(["-c", "printf 'first\\n' >&2; printf 'final' >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let capture = StderrTail::default();
+        let task = spawn_stderr_forwarder(child.stderr.take().unwrap(), capture.clone());
+        child.wait().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(capture.string(), "first\nfinal\n");
     }
 }

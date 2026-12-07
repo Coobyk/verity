@@ -12,11 +12,11 @@ scan_range() {
     for f in $names; do
         base=$(basename "$f")
         case "$base" in
-            config.toml|state.sqlite|state.sqlite-*|*.session|backup.7z|setup.7z|*.part)
+            config.toml|mcp.json|state.sqlite|state.sqlite-*|*.session|backup.7z|setup.7z|*.part)
                 fail="$fail\n  forbidden file: $f";;
         esac
         case "$f" in
-            deaths/*|media/*)
+            deaths/*|media/*|history/*|bots/*|models/*)
                 fail="$fail\n  forbidden path: $f";;
         esac
     done

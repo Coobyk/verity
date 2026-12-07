@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use grammers_session::defs::PeerRef;
+#[cfg(test)]
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
@@ -47,6 +48,7 @@ use crate::liveness::{self, Heartbeat};
 use crate::mtproto::Tg;
 use crate::rich::{split_markdown, RICH_LIMIT, TEXT_LIMIT};
 use crate::store::{Bot, Store};
+use crate::turn_coord::{BotTurnCoordinator, DelayPolicy, PendingMsg};
 use crate::{Error, Result};
 
 /// How many DM messages are fetched as turn context (when a user
@@ -64,15 +66,6 @@ const MAX_HELPERS: usize = 3;
 /// the real reply lands.
 const PROGRESS_AFTER: Duration = Duration::from_secs(12);
 const PROGRESS_TICK: Duration = Duration::from_secs(20);
-/// How many agent turns may run at once per bot; extra messages queue on
-/// the semaphore (work turns are marked 🕒 while they wait). `VERITY_MAX_TURNS` overrides.
-fn max_turns() -> usize {
-    std::env::var("VERITY_MAX_TURNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4)
-}
-
 /// Builds the harness for a bot's `provider` string (`pi`, `echo`,
 /// `acp:<cmd> [args]`).
 pub type MakeHarness = dyn Fn(&str) -> Arc<dyn Harness> + Send + Sync;
@@ -105,6 +98,12 @@ struct Env {
     dm_peers: Arc<std::sync::Mutex<std::collections::HashMap<String, PeerRef>>>,
     /// Sign-of-life registry the watchdog timer reads.
     hb: Heartbeat,
+    /// Owner typing/cloud-draft state observed through MTProto.
+    typing: crate::mtproto::TypingTracker,
+    /// Short-lived tokens for the browser MCP connect flow.
+    connect_tokens: crate::mcp::ConnectTokens,
+    /// Base URL used in connect links (public override, else local bind).
+    api_base_url: Option<String>,
 }
 
 /// Supervisor sweep interval: how often the bridge looks for newly
@@ -127,6 +126,11 @@ impl Bridge {
     /// Run every bot in the store forever. Individual bot loops log and
     /// keep polling on transient failures.
     pub async fn run(&self) -> Result<()> {
+        let cfg = crate::config::Config::load().unwrap_or_default();
+        let api_base_url = cfg
+            .public_url
+            .clone()
+            .or_else(|| cfg.api_bind.as_ref().map(|b| format!("http://{b}")));
         let env = Env {
             db: self.db_path.clone(),
             make: self.make_harness.clone(),
@@ -134,8 +138,36 @@ impl Bridge {
             owner_id: self.owner_id,
             dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             hb: Heartbeat::default(),
+            typing: crate::mtproto::TypingTracker::default(),
+            connect_tokens: crate::mcp::ConnectTokens::default(),
+            api_base_url,
         };
+        let _ = crate::reminders::init(&env.db);
         env.hb.spawn_flusher();
+        // MTProto typing/cloud-draft tracker. The user session sees the owner
+        // typing in each bot DM; the per-bot coordinator uses this to stretch
+        // interruption quiet windows from 5s to 10s.
+        if let Some(tg) = env.tg.clone() {
+            let typing = env.typing.clone();
+            tokio::spawn(async move {
+                loop {
+                    match tg.updates().await {
+                        Ok(events) => {
+                            for event in events {
+                                if let crate::mtproto::TgEvent::Typing { peer_id, active } = event {
+                                    typing.record(peer_id, active);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "typing tracker update drain failed");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            });
+        }
         // Periodic backup of ~/verity into the owner's DM with the lead
         // bot — the off-machine copy that survives a dead laptop or a
         // move to a VM. First one lands a full interval in;
@@ -167,24 +199,124 @@ impl Bridge {
                 }
             });
         }
-        // Mobile-app JSON API — bound only when config asks for it and a
-        // user session exists to serve Telegram data through. No
-        // `api_token` means the API itself refuses every non-health
-        // route; never run it open.
-        let cfg = crate::config::Config::load().unwrap_or_default();
-        if let (Some(bind), Some(tg)) = (cfg.api_bind.clone(), env.tg.clone()) {
+        // Webhook events and connect links share the HTTP API. It binds even
+        // without a user session: Telegram-data routes may be unavailable, but
+        // webhooks and the MCP connect UI must still work.
+        let (webhook_tx, mut webhook_rx) = crate::webhooks::channel();
+        if let Some(bind) = cfg.api_bind.clone() {
             let api = crate::api::Api {
-                tg,
+                tg: env.tg.clone(),
                 db: env.db.clone(),
                 token: cfg.api_token.clone(),
+                webhook_secret: cfg.webhook_secret.clone(),
+                webhook_tx: Some(webhook_tx),
+                connect_tokens: env.connect_tokens.clone(),
             };
             tokio::spawn(async move {
                 if let Err(e) = crate::api::serve(&bind, api).await {
                     warn!(error = %e, "api server stopped");
                 }
             });
-        } else if cfg.api_bind.is_some() {
-            warn!("api_bind set but no user session — api disabled");
+        }
+
+        // Webhook consumer: route each event to its requested bot (or the
+        // primary bot) as a proactive owner-DM turn. The agent decides whether
+        // it is worth telling the owner; `:::silent:::` suppresses the reply.
+        {
+            let env = env.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = webhook_rx.recv().await {
+                    let target = match ev.bot.as_deref() {
+                        Some(name) => find_bot(&env.db, name).await,
+                        None => None,
+                    };
+                    let target = match target {
+                        Some(bot) => Some(bot),
+                        None => db_call(&env.db, |s| s.primary_bot()).await.ok().flatten(),
+                    };
+                    let (Some(bot), Some(owner)) = (target, env.owner_id) else {
+                        warn!(source = %ev.source, event = %ev.event, "webhook dropped — no target bot or owner");
+                        continue;
+                    };
+                    let prompt = crate::webhooks::format_webhook_prompt(&ev);
+                    let env2 = env.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = do_turn(
+                            &env2,
+                            &bot,
+                            owner,
+                            &prompt,
+                            0,
+                            None,
+                            Activity::default(),
+                            None,
+                            None,
+                        )
+                        .await
+                        {
+                            warn!(bot = %bot.name, error = %e, "webhook turn failed");
+                        }
+                    });
+                }
+            });
+        }
+
+        // Reminder scheduler: sqlite is synchronous, so collection happens in
+        // a blocking lane; each due reminder then becomes a proactive turn in
+        // the DM it was created from.
+        {
+            let env = env.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tick.tick().await;
+                    let db = env.db.clone();
+                    let due = match tokio::task::spawn_blocking(move || {
+                        crate::reminders::take_due(&db, now_secs() as i64)
+                    })
+                    .await
+                    {
+                        Ok(Ok(due)) => due,
+                        Ok(Err(e)) => {
+                            warn!(error = %e, "reminder scan failed");
+                            Vec::new()
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "reminder scan task failed");
+                            Vec::new()
+                        }
+                    };
+                    for reminder in due {
+                        let Some(bot) = find_bot(&env.db, &reminder.bot).await else {
+                            warn!(bot = %reminder.bot, id = reminder.id, "reminder dropped — bot missing");
+                            continue;
+                        };
+                        let prompt = format!(
+                            "[Reminder due (#{}): {}]
+Text the owner naturally about this reminder (or run any requested task, delegating real work to SWE-2.1-high subagents).",
+                            reminder.id, reminder.text
+                        );
+                        let env2 = env.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = do_turn(
+                                &env2,
+                                &bot,
+                                reminder.chat_id,
+                                &prompt,
+                                0,
+                                None,
+                                Activity::default(),
+                                None,
+                                None,
+                            )
+                            .await
+                            {
+                                warn!(bot = %bot.name, id = reminder.id, error = %e, "reminder turn failed");
+                            }
+                        });
+                    }
+                }
+            });
         }
         // Supervisor: run a loop per bot in the store, and pick up bots
         // registered later (`bot new` or a `:::bot_new:::` marker) without
@@ -270,6 +402,9 @@ fn now_secs() -> u64 {
 async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> Result<()> {
     let api = BotApi::new(&bot.token);
     let me = api.get_me().await?;
+    // Bots are conversational only: Telegram's `/` menu stays empty even
+    // though a few hidden developer commands are still parsed below.
+    let _ = api.delete_my_commands().await;
     info!(bot = %bot.name, username = ?me.username, "polling");
 
     // Skip the offline backlog: confirm everything pending so a restart
@@ -282,31 +417,110 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
         .and_then(|u| u.last().map(|u| u.update_id + 1))
         .unwrap_or(0);
 
-    // Per-message work runs in tasks so a slow turn never mutes the bot:
-    // the poll loop spawns and keeps polling. Turns themselves are
-    // bounded by `sem` — queued messages wait silently in sqlite.
+    // Media download / voice transcription run in small preprocessing tasks;
+    // the conversational lane itself is single-threaded so rapid-fire texts
+    // can interrupt and coalesce into one natural answer.
     let mut inflight = tokio::task::JoinSet::new();
-    let sem = Arc::new(Semaphore::new(max_turns()));
+    let coord = BotTurnCoordinator::new(DelayPolicy::default());
     // Consecutive getUpdates 409s — reset on the first clean poll.
     let mut conflicts = 0u32;
 
     // Crash recovery: leftover pending records mean the last run died
-    // mid-turn — the reaction is still on those messages. Re-run each;
-    // every turn's home is the owner's DM with this bot.
+    // mid-turn. Re-queue them through the same coordinator; if several
+    // belonged to one burst they naturally recombine.
     let owner = env.owner_id;
     for (mid, chat, text) in recover_pending(&env.db, &bot.name).await {
         warn!(bot = %bot.name, msg = mid, "resuming crashed turn");
         let Some(chat_id) = chat.or(owner) else {
             continue;
         };
-        let (api, bot, env, sem) = (api.clone(), bot.clone(), env.clone(), sem.clone());
-        inflight.spawn(async move {
-            let _permit = sem.acquire().await.ok();
-            if let Err(e) = handle_turn(&api, &bot, &env, chat_id, mid, &text).await {
-                warn!(bot = %bot.name, error = %e, "resumed turn failed");
-            }
+        coord.push(PendingMsg {
+            message_id: mid,
+            chat_id,
+            fast_lane: uses_fast_lane(&text),
+            text,
         });
     }
+
+    // The one conversational worker. It waits on the coordinator, runs the
+    // harness turn, and requeues an interrupted batch without telling the
+    // owner anything about the cancellation machinery.
+    let worker = {
+        let api = api.clone();
+        let bot = bot.clone();
+        let env = env.clone();
+        let coord = coord.clone();
+        let bot_peer_id = me.id;
+        tokio::spawn(async move {
+            loop {
+                let typing = env.typing.clone();
+                let (batch, cancel_rx) = coord
+                    .next_batch(move || typing.is_typing(bot_peer_id, Duration::from_secs(12)))
+                    .await;
+                if batch.is_empty() {
+                    continue;
+                }
+                let (message_id, chat_id, text) = crate::turn_coord::combine_messages(&batch);
+                let fast_lane = uses_fast_lane(&text);
+                let result = handle_turn_inner(
+                    &api,
+                    &bot,
+                    &env,
+                    chat_id,
+                    message_id,
+                    &text,
+                    Some(cancel_rx),
+                    Some(coord.clone()),
+                )
+                .await;
+
+                let cancelled = result.as_ref().err().is_some_and(is_turn_cancelled);
+                if cancelled {
+                    coord.requeue_interrupted(batch);
+                    // No error bubble for an interruption — just remove the
+                    // in-progress reaction and wait for the quiet window.
+                    let _ = api.clear_reaction(chat_id, message_id).await;
+                } else {
+                    // Every message in a coalesced batch had its own pending
+                    // record. The representative turn clears only the newest;
+                    // sweep the rest once the combined answer is finished.
+                    let keys = batch
+                        .iter()
+                        .map(|m| {
+                            (
+                                pending_key(&bot.name, m.message_id, m.chat_id),
+                                progress_key(&bot.name, m.message_id, m.chat_id),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = db_call(&env.db, move |s| {
+                        for (pkey, gkey) in keys {
+                            s.kv_del(&pkey)?;
+                            s.kv_del(&gkey)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+
+                    if let Err(e) = result {
+                        warn!(bot = %bot.name, error = %e, "turn failed");
+                        if !fast_lane {
+                            let _ = api.set_reaction(chat_id, message_id, "⚠️").await;
+                        }
+                        let detail: String = e.to_string().chars().take(300).collect();
+                        let _ = api
+                            .send_message(
+                                chat_id,
+                                &format!("uh — broke on my side: {detail}"),
+                                Some(message_id),
+                            )
+                            .await;
+                    }
+                }
+                coord.finish_turn();
+            }
+        })
+    };
 
     loop {
         // Prove liveness to the supervisor's watchdog — a stale beat
@@ -321,6 +535,7 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
             Ok(Some(_)) => {}
             Ok(None) => {
                 info!(bot = %bot.name, "unregistered — stopping loop");
+                worker.abort();
                 inflight.abort_all();
                 return Ok(());
             }
@@ -399,6 +614,11 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
                 }
                 continue;
             }
+            if let Some(stopped) = update.stopped_message_generation {
+                info!(bot = %bot.name, chat = stopped.chat.id, draft = ?stopped.draft_id, "owner stopped message generation");
+                coord.cancel_active();
+                continue;
+            }
             let Some(msg) = update.message else { continue };
             // One home: the owner's DM with this bot (private chats
             // have positive ids). Strangers and groups get silence.
@@ -411,42 +631,104 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
             if msg.from.as_ref().map(|u| u.is_bot).unwrap_or(true) {
                 continue; // never react to bots (incl. ourselves)
             }
-            let chat_id = msg.chat.id;
-            // Spawn and keep polling: each message gets its own task so a
-            // long turn doesn't block the next one.
-            let (api, bot, env, sem) = (api.clone(), bot.clone(), env.clone(), sem.clone());
+            // Preprocess in a side task (download media, transcribe voice,
+            // format quotes, answer hidden dev commands), then push the ready
+            // message into the single conversational coordinator.
+            let (api, bot, env, coord) = (api.clone(), bot.clone(), env.clone(), coord.clone());
             inflight.spawn(async move {
-                handle_message(&api, &bot, &env, chat_id, sem, msg).await;
+                if let Some(pending) = preprocess_message(&api, &bot, &env, msg).await {
+                    coord.push(pending);
+                }
             });
         }
-        // Reap finished tasks; log the ones that went down hard.
+        // Reap finished preprocessing tasks; log the ones that went down hard.
         while let Some(res) = inflight.try_join_next() {
             if let Err(e) = res {
-                warn!(bot = %bot.name, error = %e, "message task ended badly");
+                warn!(bot = %bot.name, error = %e, "message preprocessing task ended badly");
             }
         }
     }
 }
 
-/// One message's full pipeline: attachment → text → command check →
-/// turn. Runs as its own task; turns queue on `sem` so a burst can't
-/// fan out unbounded.
-async fn handle_message(
+/// Downloadable voice/audio media, normalized into the same attachment
+/// shape used by `save_media`.
+fn voice_attachment(msg: &crate::botapi::Message) -> Option<Attachment> {
+    if let Some(v) = &msg.voice {
+        if v.file_size.map(|s| s <= 20 * 1024 * 1024).unwrap_or(true) {
+            return Some(Attachment {
+                file_id: v.file_id.clone(),
+                desc: "voice note".into(),
+                ext: "ogg".into(),
+            });
+        }
+    }
+    if let Some(a) = &msg.audio {
+        if a.file_size.map(|s| s <= 20 * 1024 * 1024).unwrap_or(true) {
+            let ext = a
+                .file_name
+                .as_deref()
+                .and_then(|n| n.rsplit_once('.'))
+                .map(|(_, e)| e.chars().take(8).collect::<String>())
+                .or_else(|| match a.mime_type.as_deref() {
+                    Some("audio/mpeg") => Some("mp3".into()),
+                    Some("audio/mp4") | Some("audio/x-m4a") => Some("m4a".into()),
+                    Some("audio/ogg") | Some("audio/opus") => Some("ogg".into()),
+                    Some("audio/wav") | Some("audio/x-wav") => Some("wav".into()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "audio".into());
+            return Some(Attachment {
+                file_id: a.file_id.clone(),
+                desc: "audio".into(),
+                ext,
+            });
+        }
+    }
+    None
+}
+
+/// Message preprocessing: media/voice/quotes and hidden dev commands. The
+/// returned pending message is ready for the bot's conversational lane.
+async fn preprocess_message(
     api: &BotApi,
     bot: &Bot,
     env: &Env,
-    chat_id: i64,
-    sem: Arc<Semaphore>,
     msg: crate::botapi::Message,
-) {
-    // Text or caption; media gets downloaded and its local path
-    // appended so the agent can actually look at it.
+) -> Option<PendingMsg> {
+    // Text or caption; media gets downloaded and its local path appended so
+    // the agent can inspect it. Voice/audio first become a transcript.
     let mut text = msg
         .text
         .clone()
         .or_else(|| msg.caption.clone())
         .unwrap_or_default();
-    if let Some(att) = attachment(&msg) {
+
+    if let Some(att) = voice_attachment(&msg) {
+        match save_media(api, &env.db, &bot.name, msg.message_id, &att).await {
+            Ok(path) => {
+                let cfg = crate::config::Config::load().unwrap_or_default();
+                let mut voice_cfg = crate::voice::VoiceConfig::default();
+                voice_cfg.custom_cmd = cfg.voice_cmd.clone();
+                voice_cfg.model = cfg.voice_model.clone();
+                let note = match crate::voice::transcribe(&path, &voice_cfg).await {
+                    Ok(transcript) if !transcript.trim().is_empty() => {
+                        format!("[Voice note]: {}", transcript.trim())
+                    }
+                    Ok(_) => "[Voice note transcription unavailable]".into(),
+                    Err(e) => {
+                        warn!(bot = %bot.name, error = %e, "voice transcription failed");
+                        "[Voice note transcription unavailable]".into()
+                    }
+                };
+                text = if text.is_empty() {
+                    note
+                } else {
+                    format!("{text}\n\n{note}")
+                };
+            }
+            Err(e) => warn!(bot = %bot.name, error = %e, "voice download failed"),
+        }
+    } else if let Some(att) = attachment(&msg) {
         match save_media(api, &env.db, &bot.name, msg.message_id, &att).await {
             Ok(path) => {
                 let note = format!(
@@ -465,55 +747,113 @@ async fn handle_message(
             }
         }
     }
-    if text.trim().is_empty() {
-        return;
+
+    if let Some(quoted) = crate::reply::format_quoted_context(&msg) {
+        text = if text.is_empty() {
+            quoted
+        } else {
+            format!("{quoted}\n\n{text}")
+        };
     }
-    // Settings commands never reach the agent — they answer immediately.
+    if text.trim().is_empty() {
+        return None;
+    }
+
+    // Hidden developer commands. They are deliberately absent from
+    // Telegram's command menu and never reach the agent.
     let t = text.trim();
     if t == "/settings" || t == "/set" || t.starts_with("/set ") {
-        handle_settings(api, chat_id, msg.message_id, t).await;
-        return;
+        handle_settings(api, msg.chat.id, msg.message_id, t).await;
+        return None;
+    }
+    if matches!(t, "/reset" | "/clear" | "/clearchat") {
+        ask_quiz(api, msg.chat.id, &t[1..]).await;
+        return None;
+    }
+    if t == "/backup" {
+        let _ = api
+            .send_message(msg.chat.id, "backing things up…", Some(msg.message_id))
+            .await;
+        let note = match crate::backup::upload(api, msg.chat.id).await {
+            Ok(files) => format!("🗄 backed up {}", files.join(", ")),
+            Err(e) => format!("⚠️ backup failed: {e}"),
+        };
+        let _ = api.send_message(msg.chat.id, &note, Some(msg.message_id)).await;
+        return None;
     }
     // /start → the greeting ritual (sent once; the kv flag marks it).
-    if text.trim() == "/start" {
+    if t == "/start" {
         let gkey = format!("greeted:{}", bot.name);
         if let Some(g) = &bot.greeting {
-            let _ = send_reply(api, chat_id, g, Some(msg.message_id)).await;
-            let gkey2 = gkey.clone();
-            let _ = db_call(&env.db, move |s| s.kv_set(&gkey2, "1")).await;
-            return;
+            let _ = send_reply(api, msg.chat.id, g, Some(msg.message_id)).await;
+            let _ = db_call(&env.db, move |s| s.kv_set(&gkey, "1")).await;
+            return None;
         }
     }
+
     debug!(bot = %bot.name, %text, "turn request");
     let fast_lane = uses_fast_lane(&text);
-    let pkey = pending_key(&bot.name, msg.message_id, chat_id);
+    let pkey = pending_key(&bot.name, msg.message_id, msg.chat.id);
     let pval = text.clone();
     if let Err(e) = db_call(&env.db, move |s| s.kv_set(&pkey, &pval)).await {
         warn!(bot = %bot.name, error = %e, "pending turn write failed");
     }
-    // Work waiting for a free lane wears 🕒; `handle_turn` swaps it to 👀
-    // once the turn actually starts. A lane that is already free skips the
-    // clock flash entirely.
+    Some(PendingMsg {
+        message_id: msg.message_id,
+        chat_id: msg.chat.id,
+        text,
+        fast_lane,
+    })
+}
+
+/// Compatibility pipeline used by the bridge unit tests: preprocess one
+/// message and run it through the older semaphore lane. Production polling
+/// uses `preprocess_message` + `BotTurnCoordinator` instead.
+#[cfg(test)]
+async fn handle_message(
+    api: &BotApi,
+    bot: &Bot,
+    env: &Env,
+    _chat_id: i64,
+    sem: Arc<Semaphore>,
+    msg: crate::botapi::Message,
+) {
+    let Some(pending) = preprocess_message(api, bot, env, msg).await else {
+        return;
+    };
     let _permit = match sem.clone().try_acquire_owned() {
         Ok(permit) => Some(permit),
         Err(_) => {
-            if !fast_lane {
-                let _ = api.set_reaction(chat_id, msg.message_id, "🕒").await;
+            if !pending.fast_lane {
+                let _ = api
+                    .set_reaction(pending.chat_id, pending.message_id, "🕒")
+                    .await;
             }
             sem.acquire_owned().await.ok()
         }
     };
-    if let Err(e) = handle_turn(api, bot, env, chat_id, msg.message_id, &text).await {
+    if let Err(e) = handle_turn(
+        api,
+        bot,
+        env,
+        pending.chat_id,
+        pending.message_id,
+        &pending.text,
+    )
+    .await
+    {
         warn!(bot = %bot.name, error = %e, "turn failed");
-        if !fast_lane {
-            let _ = api.set_reaction(chat_id, msg.message_id, "⚠️").await;
+        if !pending.fast_lane {
+            let _ = api
+                .set_reaction(pending.chat_id, pending.message_id, "⚠️")
+                .await;
         }
         let detail: String = e.to_string().chars().take(300).collect();
         let _ = api
             .send_message(
-                chat_id,
+                pending.chat_id,
                 &format!("uh — broke on my side: {detail}"),
-                Some(msg.message_id),
+                Some(pending.message_id),
             )
             .await;
     }
@@ -651,6 +991,7 @@ async fn run_command(
     match cmd {
         "clear" => {
             let _ = db_call(&env.db, wipe).await;
+            crate::harness::reset_bot_sessions(&bot.name).await;
             let _ = api.delete_message(chat_id, confirm_mid).await;
             let _ = api.send_message(chat_id, "memory wiped", None).await;
         }
@@ -933,6 +1274,14 @@ struct Markers {
     /// `:::shutdown:::` / `:::restart:::` — how the service should die
     /// once this turn's paperwork is done.
     exit: Option<Exit>,
+    /// `:::silent:::` — suppress an otherwise empty proactive reply.
+    silent: bool,
+    /// `:::remind <when> | <message>:::` entries.
+    remind: Vec<(String, String)>,
+    /// `:::remind_cancel <id>:::` entries.
+    remind_cancel: Vec<i64>,
+    /// `:::mcp_link [preset]:::` entries.
+    mcp_link: Vec<Option<String>>,
 }
 
 /// How a turn asked for the service to end.
@@ -1005,6 +1354,13 @@ fn extract_markers(reply: &str) -> (String, Markers) {
         let t = line.trim();
         if t.starts_with(":::") && t.ends_with(":::") && t.len() > 6 {
             let inner = t[3..t.len() - 3].trim();
+            // `:::split:::` is reply shaping, not bridge control — preserve it
+            // verbatim so `reply::split_bubbles` can turn it into separate
+            // Telegram bubbles after all other markers are stripped.
+            if inner.eq_ignore_ascii_case("split") {
+                kept.push(line);
+                continue;
+            }
             let (verb, rest) = inner
                 .split_once(|c: char| c.is_whitespace() || c == ':')
                 .map(|(v, r)| (v, r.trim_start_matches(':').trim()))
@@ -1046,6 +1402,21 @@ fn extract_markers(reply: &str) -> (String, Markers) {
                 }
                 "shutdown" => markers.exit = Some(Exit::Stop),
                 "restart" => markers.exit = Some(Exit::Restart),
+                "silent" => markers.silent = true,
+                "remind" => {
+                    if let Some((when, msg)) = rest.split_once('|') {
+                        let (when, msg) = (when.trim(), msg.trim());
+                        if !when.is_empty() && !msg.is_empty() {
+                            markers.remind.push((when.into(), msg.into()));
+                        }
+                    }
+                }
+                "remind_cancel" => {
+                    if let Ok(id) = rest.parse::<i64>() {
+                        markers.remind_cancel.push(id);
+                    }
+                }
+                "mcp_link" => markers.mcp_link.push((!rest.is_empty()).then(|| rest.to_string())),
                 // `bot_new name | token | instructions [| provider]`
                 "bot_new" => {
                     let mut f = rest.split('|').map(str::trim);
@@ -1076,19 +1447,26 @@ fn extract_markers(reply: &str) -> (String, Markers) {
 /// (again split at the cap) when rich parsing rejects the markdown.
 /// `reply_to` threads every part back to the triggering message.
 async fn send_reply(api: &BotApi, chat_id: i64, reply: &str, reply_to: Option<i64>) -> Result<()> {
-    for part in split_markdown(reply, RICH_LIMIT) {
-        match api
-            .send_rich_message(chat_id, InputRichMessage::markdown(&part), reply_to)
-            .await
-        {
-            Ok(_) => continue,
-            Err(e) => {
-                warn!(error = %e, "rich send failed, falling back to text");
-                for chunk in split_markdown(&part, TEXT_LIMIT) {
-                    // Legacy markdown render first; raw text last resort.
-                    if let Err(e) = api.send_markdown_message(chat_id, &chunk, reply_to).await {
-                        warn!(error = %e, "legacy markdown send failed, sending raw");
-                        api.send_message(chat_id, &chunk, reply_to).await?;
+    let bubbles = crate::reply::split_bubbles(reply);
+    for (bubble_ix, bubble) in bubbles.iter().enumerate() {
+        if bubble_ix > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let thread_to = if bubble_ix == 0 { reply_to } else { None };
+        for part in split_markdown(bubble, RICH_LIMIT) {
+            match api
+                .send_rich_message(chat_id, InputRichMessage::markdown(&part), thread_to)
+                .await
+            {
+                Ok(_) => continue,
+                Err(e) => {
+                    warn!(error = %e, "rich send failed, falling back to text");
+                    for chunk in split_markdown(&part, TEXT_LIMIT) {
+                        // Legacy markdown render first; raw text last resort.
+                        if let Err(e) = api.send_markdown_message(chat_id, &chunk, thread_to).await {
+                            warn!(error = %e, "legacy markdown send failed, sending raw");
+                            api.send_message(chat_id, &chunk, thread_to).await?;
+                        }
                     }
                 }
             }
@@ -1143,6 +1521,7 @@ async fn handle_settings(api: &BotApi, chat_id: i64, mid: i64, text: &str) {
 
 /// A human-facing turn: work-lane reaction, typing keep-alive, progress
 /// message on slow work, ✅ when the reply lands.
+#[cfg(test)]
 async fn handle_turn(
     api: &BotApi,
     bot: &Bot,
@@ -1150,6 +1529,24 @@ async fn handle_turn(
     chat_id: i64,
     message_id: i64,
     text: &str,
+) -> Result<()> {
+    handle_turn_inner(api, bot, env, chat_id, message_id, text, None, None).await
+}
+
+fn is_turn_cancelled(e: &Error) -> bool {
+    matches!(e, Error::Harness(msg) if msg.contains("turn cancelled"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_turn_inner(
+    api: &BotApi,
+    bot: &Bot,
+    env: &Env,
+    chat_id: i64,
+    message_id: i64,
+    text: &str,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    coord: Option<BotTurnCoordinator>,
 ) -> Result<()> {
     let fast_lane = uses_fast_lane(text);
     if !fast_lane {
@@ -1186,7 +1583,18 @@ async fn handle_turn(
         existing,
     );
 
-    let result = do_turn(env, bot, chat_id, text, 0, Some(message_id), activity).await;
+    let result = do_turn(
+        env,
+        bot,
+        chat_id,
+        text,
+        0,
+        Some(message_id),
+        activity,
+        cancel,
+        coord,
+    )
+    .await;
 
     keepalive.abort();
     progress.abort();
@@ -1197,12 +1605,19 @@ async fn handle_turn(
     // Turn over — clear the pending record and the ⏳ id that rode
     // beside it, then resolve the 👀: ✅ only when the turn spawned
     // helpers; a plain reply leaves no mark. Chat-lane turns never wore one.
+    let cancelled = result.as_ref().err().is_some_and(is_turn_cancelled);
     let pkey = pending_key(&bot.name, message_id, chat_id);
-    let _ = db_call(&env.db, move |s| {
-        s.kv_del(&pkey)?;
-        s.kv_del(&gkey)
-    })
-    .await;
+    if cancelled {
+        // Interrupted turns are requeued by the coordinator, so their sqlite
+        // pending record must survive. Only the transient progress id goes.
+        let _ = db_call(&env.db, move |s| s.kv_del(&gkey)).await;
+    } else {
+        let _ = db_call(&env.db, move |s| {
+            s.kv_del(&pkey)?;
+            s.kv_del(&gkey)
+        })
+        .await;
+    }
     if !fast_lane {
         match &result {
             Ok(o) if o.helpers => {
@@ -1375,6 +1790,30 @@ fn quick_prompt(text: &str) -> bool {
     !HARD.iter().any(|k| lower.contains(k))
 }
 
+/// Compact a collected week/month transcript into a bounded deterministic
+/// digest. The first lines preserve chronology; omitted middle material is
+/// explicitly marked so the summary remains truthful.
+fn concise_history_summary(days: &str) -> String {
+    const MAX: usize = 3_000;
+    let clean = days
+        .lines()
+        .filter(|line| !line.starts_with("<!-- verity-entry:"))
+        .collect::<Vec<_>>()
+        .join("
+");
+    if clean.len() <= MAX {
+        return clean.trim().to_string();
+    }
+    let head_len = MAX / 2;
+    let tail_len = MAX - head_len - 80;
+    let head: String = clean.chars().take(head_len).collect();
+    let tail: String = clean
+        .chars()
+        .skip(clean.chars().count().saturating_sub(tail_len))
+        .collect();
+    format!("{}\n\n… older messages omitted …\n\n{}", head.trim_end(), tail.trim_start())
+}
+
 /// One turn of agent work for `bot` in `chat_id` (the owner's DM):
 /// context → harness → markers → memory, helpers, tells → rich reply.
 /// Shared by human turns (depth 0, via `handle_turn`) and `tell`-routed
@@ -1393,15 +1832,34 @@ async fn do_turn(
     depth: u8,
     reply_to: Option<i64>,
     activity: Activity,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    turn_coord: Option<BotTurnCoordinator>,
 ) -> Result<TurnOutcome> {
     let api = BotApi::new(&bot.token);
     let harness = (env.make)(&bot.provider);
 
-    // 1. Context: memory, transcript, teammate roster.
+    // 1. Context: memory, active reminders, transcript, teammate roster,
+    // Markdown history, and the bot's private workspace.
+    let cfg = crate::config::Config::load().unwrap_or_default();
     let bot_name = bot.name.clone();
-    let memory = db_call(&env.db, move |s| s.recall(&bot_name))
+    let mut memory = db_call(&env.db, move |s| s.recall(&bot_name))
         .await
         .unwrap_or_default();
+    let active_reminders = {
+        let db = env.db.clone();
+        let bot_name = bot.name.clone();
+        tokio::task::spawn_blocking(move || crate::reminders::list(&db, &bot_name))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default()
+    };
+    for reminder in &active_reminders {
+        memory.push((
+            format!("reminder #{}", reminder.id),
+            crate::reminders::format_reminder(reminder),
+        ));
+    }
     let peers = db_call(&env.db, {
         let me = bot.name.clone();
         move |s| {
@@ -1423,9 +1881,41 @@ async fn do_turn(
         },
         None => Vec::new(),
     };
+    let bot_dir = crate::config::Config::bot_dir(&bot.name)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| "/".into()));
+    if let Err(e) = std::fs::create_dir_all(&bot_dir) {
+        warn!(bot = %bot.name, error = %e, "bot workspace creation failed");
+    }
+    let history_dir = crate::config::Config::bot_history_dir(&bot.name)
+        .unwrap_or_else(|_| bot_dir.join("history"));
+    if let Err(e) = std::fs::create_dir_all(&history_dir) {
+        warn!(bot = %bot.name, error = %e, "bot history directory creation failed");
+    }
+    let history_summary = {
+        let summary = crate::history::read_latest(&history_dir, 3000);
+        (!summary.trim().is_empty()).then_some(summary)
+    };
     let gkey = format!("greeted:{}", bot.name);
     let first_contact =
         depth == 0 && matches!(db_call(&env.db, move |s| s.kv_get(&gkey)).await, Ok(None));
+
+    // Native draft streaming is best-effort. Agent text deltas go through
+    // `stream_tx`; the streamer is stopped immediately before final bubbles.
+    let stream_mode = crate::reply::StreamMode::parse(cfg.stream_replies());
+    let (stream_tx, streamer) = if stream_mode == crate::reply::StreamMode::Off {
+        (None, None)
+    } else {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Some(tx),
+            Some(crate::reply::DraftStreamer::start(
+                api.clone(),
+                chat_id,
+                stream_mode,
+                rx,
+            )),
+        )
+    };
     let ctx = TurnContext {
         bot_name: bot.name.clone(),
         instructions: bot.instructions.clone(),
@@ -1433,13 +1923,26 @@ async fn do_turn(
         history,
         peers,
         first_contact,
-        cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
+        cwd: bot_dir,
         model: turn_model(&bot.model, text),
+        mcp_servers: crate::mcp::acp_servers_for_session(),
+        stream_tx,
+        cancel,
+        history_summary,
+        repo_dir: crate::config::Config::home().ok(),
         activity,
     };
 
     // 2. Work.
-    let out = harness.run_turn(&ctx, text).await?;
+    let out = match harness.run_turn(&ctx, text).await {
+        Ok(out) => out,
+        Err(e) => {
+            if let Some(streamer) = streamer {
+                streamer.stop().await;
+            }
+            return Err(e);
+        }
+    };
     if first_contact {
         let gkey = format!("greeted:{}", bot.name);
         let _ = db_call(&env.db, move |s| s.kv_set(&gkey, "1")).await;
@@ -1449,7 +1952,7 @@ async fn do_turn(
     // 3. Memory markers persist under the acting bot's name.
     if !markers.remember.is_empty() {
         let bot_name = bot.name.clone();
-        let mem = markers.remember;
+        let mem = markers.remember.clone();
         db_call(&env.db, move |s| {
             for (k, v) in &mem {
                 s.remember(&bot_name, k, v)?;
@@ -1459,9 +1962,47 @@ async fn do_turn(
         .await?;
     }
 
+    // Reminder markers execute immediately. Confirmation text is used only
+    // when the agent otherwise produced no visible reply.
+    let mut marker_notes = Vec::new();
+    for (when, message) in &markers.remind {
+        let db = env.db.clone();
+        let bot_name = bot.name.clone();
+        let when = when.clone();
+        let message = message.clone();
+        let added = tokio::task::spawn_blocking(move || {
+            crate::reminders::add(&db, &bot_name, chat_id, &when, &message, now_secs() as i64)
+        })
+        .await;
+        match added {
+            Ok(Ok(reminder)) => marker_notes.push(format!(
+                "reminder set — {}",
+                crate::reminders::format_reminder(&reminder)
+            )),
+            Ok(Err(e)) => warn!(bot = %bot.name, error = %e, "reminder add failed"),
+            Err(e) => warn!(bot = %bot.name, error = %e, "reminder add task failed"),
+        }
+    }
+    for id in &markers.remind_cancel {
+        let db = env.db.clone();
+        let bot_name = bot.name.clone();
+        let id = *id;
+        let cancelled = tokio::task::spawn_blocking(move || {
+            crate::reminders::cancel(&db, &bot_name, id)
+        })
+        .await;
+        match cancelled {
+            Ok(Ok(true)) => marker_notes.push(format!("reminder #{id} cancelled")),
+            Ok(Ok(false)) => marker_notes.push(format!("couldn't find active reminder #{id}")),
+            Ok(Err(e)) => warn!(bot = %bot.name, error = %e, "reminder cancel failed"),
+            Err(e) => warn!(bot = %bot.name, error = %e, "reminder cancel task failed"),
+        }
+    }
+
     // 4. Helpers: same harness, subtask prompt, results folded back as
     //    collapsible blocks in completion order. Helper output is raw —
-    //    no marker recursion.
+    //    no marker recursion. Real work always uses the configured work model
+    //    (SWE-2.1-high by default) even when the parent was fast-lane chat.
     let mut helpers = tokio::task::JoinSet::new();
     for (label, task) in markers.spawn.iter().take(MAX_HELPERS) {
         let hctx = TurnContext {
@@ -1473,7 +2014,12 @@ async fn do_turn(
             peers: vec![],
             first_contact: false,
             cwd: ctx.cwd.clone(),
-            model: ctx.model.clone(),
+            model: Some(cfg.work_model()),
+            mcp_servers: ctx.mcp_servers.clone(),
+            stream_tx: None,
+            cancel: ctx.cancel.clone(),
+            history_summary: ctx.history_summary.clone(),
+            repo_dir: ctx.repo_dir.clone(),
             activity: ctx.activity.clone(),
         };
         let (harness, label, task) = (harness.clone(), label.clone(), task.clone());
@@ -1492,13 +2038,88 @@ async fn do_turn(
         }
     }
 
-    // 5. Reply — as this bot, in the DM the request came from.
-    let reply = if reply.trim().is_empty() {
-        "Done.".to_string()
-    } else {
-        reply
-    };
-    send_reply(&api, chat_id, &reply, reply_to).await?;
+    // 5. Reply — as this bot, in the DM the request came from. `silent`
+    // suppresses only an empty proactive reply; nonempty text is still sent.
+    if reply.trim().is_empty() && !markers.silent {
+        reply = if marker_notes.is_empty() {
+            "Done.".to_string()
+        } else {
+            marker_notes.join("\n")
+        };
+    }
+    if let Some(streamer) = streamer {
+        streamer.stop().await;
+    }
+    let mut sent_reply = false;
+    if !(markers.silent && reply.trim().is_empty()) {
+        if let Some(coord) = &turn_coord {
+            coord.mark_sending();
+        }
+        send_reply(&api, chat_id, &reply, reply_to).await?;
+        sent_reply = !reply.trim().is_empty();
+    }
+
+    // Rolling Markdown history is a convenience memory, never a turn-fatal
+    // operation. Compaction/summaries are deterministic and local.
+    if sent_reply {
+        let history_dir2 = history_dir.clone();
+        let user_text = text.to_string();
+        let bot_name = bot.name.clone();
+        let reply_text = reply.clone();
+        let written = tokio::task::spawn_blocking(move || -> crate::Result<()> {
+            let rollover = crate::history::append_turn(
+                &history_dir2,
+                now_secs() as i64,
+                "owner",
+                &user_text,
+                &bot_name,
+                &reply_text,
+            )?;
+            if rollover.compact_latest {
+                crate::history::deterministic_compact_latest(&history_dir2, 12)?;
+            }
+            for (year, week) in rollover.missing_weeks {
+                let days = crate::history::collect_week_days(&history_dir2, year, week)?;
+                if !days.trim().is_empty() {
+                    crate::history::write_weekly_summary(
+                        &history_dir2,
+                        year,
+                        week,
+                        &concise_history_summary(&days),
+                    )?;
+                }
+            }
+            for (year, month) in rollover.missing_months {
+                let days = crate::history::collect_month_days(&history_dir2, year, month)?;
+                if !days.trim().is_empty() {
+                    crate::history::write_monthly_summary(
+                        &history_dir2,
+                        year,
+                        month,
+                        &concise_history_summary(&days),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(bot = %bot.name, error = %e, "history append failed"),
+            Err(e) => warn!(bot = %bot.name, error = %e, "history append task failed"),
+        }
+    }
+
+    // MCP connect links are private and short-lived; without any bind/public
+    // URL the bot explains which setting is missing instead of printing a
+    // broken link.
+    for preset in &markers.mcp_link {
+        let note = match &env.api_base_url {
+            Some(base) => env.connect_tokens.connect_url(base, preset.as_deref()),
+            None => "connect links need `public_url` or `api_bind` set in settings".into(),
+        };
+        let _ = send_reply(&api, chat_id, &note, reply_to).await;
+    }
 
     // `:::backup:::` — the reply asked for a config snapshot; upload
     // ~/verity into this same DM.
@@ -1665,6 +2286,8 @@ fn turn<'a>(
         depth,
         reply_to,
         Activity::default(),
+        None,
+        None,
     ))
 }
 
@@ -1787,6 +2410,57 @@ mod tests {
         assert!(matches!(m.exit, Some(Exit::Stop)));
         let (_, m) = extract_markers("brb\n:::restart:::");
         assert!(matches!(m.exit, Some(Exit::Restart)));
+    }
+
+    #[test]
+    fn parses_reminder_markers() {
+        let reply = "sure
+:::remind in 20m | stretch:::
+:::remind tomorrow 09:00 | standup:::";
+        let (clean, m) = extract_markers(reply);
+        assert_eq!(clean, "sure");
+        assert_eq!(
+            m.remind,
+            vec![
+                ("in 20m".to_string(), "stretch".to_string()),
+                ("tomorrow 09:00".to_string(), "standup".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_reminder_cancel_marker() {
+        let (clean, m) = extract_markers("gone
+:::remind_cancel 42:::");
+        assert_eq!(clean, "gone");
+        assert_eq!(m.remind_cancel, vec![42]);
+    }
+
+    #[test]
+    fn parses_mcp_link_with_and_without_preset() {
+        let (clean, m) = extract_markers("connect
+:::mcp_link:::
+:::mcp_link notion:::");
+        assert_eq!(clean, "connect");
+        assert_eq!(m.mcp_link, vec![None, Some("notion".to_string())]);
+    }
+
+    #[test]
+    fn parses_silent_marker() {
+        let (clean, m) = extract_markers(":::silent:::");
+        assert_eq!(clean, "");
+        assert!(m.silent);
+    }
+
+    #[test]
+    fn split_marker_survives_extraction_on_its_own_line() {
+        let reply = "first
+:::split:::
+second";
+        let (clean, m) = extract_markers(reply);
+        assert_eq!(clean, reply);
+        assert!(!m.silent);
+        assert_eq!(crate::reply::split_bubbles(&clean), vec!["first", "second"]);
     }
 
     /// A bare-bones mock of the Bot API HTTP surface: records each method
@@ -1914,6 +2588,9 @@ mod tests {
             owner_id: Some(4242),
             dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             hb: Heartbeat::default(),
+            typing: crate::mtproto::TypingTracker::default(),
+            connect_tokens: crate::mcp::ConnectTokens::default(),
+            api_base_url: None,
         };
         let bot = Bot {
             name: "scout".into(),
@@ -1978,6 +2655,9 @@ mod tests {
             owner_id: Some(4242),
             dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             hb: Heartbeat::default(),
+            typing: crate::mtproto::TypingTracker::default(),
+            connect_tokens: crate::mcp::ConnectTokens::default(),
+            api_base_url: None,
         };
         let bot = Bot {
             name: "scout".into(),
@@ -2052,6 +2732,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("verity-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let _verity_home = EnvOverride::set("VERITY_HOME", home.to_str().unwrap());
         let env = Env {
             db: dir.join("state.sqlite"),
             make: Arc::new(|_: &str| -> Arc<dyn Harness> { Arc::new(crate::harness::EchoHarness) }),
@@ -2059,6 +2741,9 @@ mod tests {
             owner_id: Some(4242),
             dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             hb: Heartbeat::default(),
+            typing: crate::mtproto::TypingTracker::default(),
+            connect_tokens: crate::mcp::ConnectTokens::default(),
+            api_base_url: None,
         };
         let bot = Bot {
             name: "scout".into(),
@@ -2122,6 +2807,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("verity-fast-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let _verity_home = EnvOverride::set("VERITY_HOME", home.to_str().unwrap());
         let env = Env {
             db: dir.join("state.sqlite"),
             make: Arc::new(|_: &str| -> Arc<dyn Harness> { Arc::new(crate::harness::EchoHarness) }),
@@ -2129,6 +2816,9 @@ mod tests {
             owner_id: Some(4242),
             dm_peers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             hb: Heartbeat::default(),
+            typing: crate::mtproto::TypingTracker::default(),
+            connect_tokens: crate::mcp::ConnectTokens::default(),
+            api_base_url: None,
         };
         let bot = Bot {
             name: "scout".into(),
