@@ -48,7 +48,10 @@ pub struct PendingMsg {
     pub message_id: i64,
     pub chat_id: i64,
     pub text: String,
-    pub fast_lane: bool,
+    /// Whether this message is likely to need real tool/delegation work.
+    /// Kept per message so a coalesced chat burst is not reclassified as
+    /// work merely because its prompt representation contains newlines.
+    pub work_lane: bool,
 }
 
 /// What happened to a newly pushed message.
@@ -310,7 +313,7 @@ mod tests {
             message_id: id,
             chat_id: 42,
             text: text.to_string(),
-            fast_lane: false,
+            work_lane: false,
         }
     }
 

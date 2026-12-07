@@ -1,7 +1,8 @@
 //! The quiet-bot loop. Each registered bot long-polls its own Bot API
 //! updates; a work-lane DM from the owner gets: 🕒 while queued → 👀 →
-//! typing → work → ✅ → rich replies (split at the 32k cap). Fast-lane
-//! chitchat skips reactions entirely. No tool-call spam.
+//! typing → work → ✅ → rich replies (split at the 32k cap). Conversation
+//! skips reactions entirely, even when model routing chooses the full chat
+//! model instead of the cheap fast lane. No tool-call spam.
 //! Bots live purely in 1:1 chats — only the owner's DM is answered;
 //! everything else gets silence.
 //!
@@ -437,7 +438,7 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
         coord.push(PendingMsg {
             message_id: mid,
             chat_id,
-            fast_lane: uses_fast_lane(&text),
+            work_lane: uses_work_lane(&text),
             text,
         });
     }
@@ -461,7 +462,10 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
                     continue;
                 }
                 let (message_id, chat_id, text) = crate::turn_coord::combine_messages(&batch);
-                let fast_lane = uses_fast_lane(&text);
+                // Coalescing joins chat bubbles with newlines; that prompt
+                // representation must not reclassify an all-chat burst as
+                // work. The lane is the union of the per-message decisions.
+                let work_lane = batch.iter().any(|m| m.work_lane);
                 let result = handle_turn_inner(
                     &api,
                     &bot,
@@ -469,6 +473,7 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
                     chat_id,
                     message_id,
                     &text,
+                    work_lane,
                     Some(cancel_rx),
                     Some(coord.clone()),
                 )
@@ -504,7 +509,7 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
 
                     if let Err(e) = result {
                         warn!(bot = %bot.name, error = %e, "turn failed");
-                        if !fast_lane {
+                        if work_lane {
                             let _ = api.set_reaction(chat_id, message_id, "⚠️").await;
                         }
                         let detail: String = e.to_string().chars().take(300).collect();
@@ -748,6 +753,11 @@ async fn preprocess_message(
         }
     }
 
+    // Classify the owner's fresh input before reply-quote context is
+    // prepended. Quoted text is context for the agent, not a new work
+    // request; otherwise replying "what gremlin" to a technical message
+    // would inherit that message's paths and work vocabulary.
+    let work_lane = uses_work_lane(&text);
     if let Some(quoted) = crate::reply::format_quoted_context(&msg) {
         text = if text.is_empty() {
             quoted
@@ -792,7 +802,6 @@ async fn preprocess_message(
     }
 
     debug!(bot = %bot.name, %text, "turn request");
-    let fast_lane = uses_fast_lane(&text);
     let pkey = pending_key(&bot.name, msg.message_id, msg.chat.id);
     let pval = text.clone();
     if let Err(e) = db_call(&env.db, move |s| s.kv_set(&pkey, &pval)).await {
@@ -802,7 +811,7 @@ async fn preprocess_message(
         message_id: msg.message_id,
         chat_id: msg.chat.id,
         text,
-        fast_lane,
+        work_lane,
     })
 }
 
@@ -824,7 +833,7 @@ async fn handle_message(
     let _permit = match sem.clone().try_acquire_owned() {
         Ok(permit) => Some(permit),
         Err(_) => {
-            if !pending.fast_lane {
+            if pending.work_lane {
                 let _ = api
                     .set_reaction(pending.chat_id, pending.message_id, "🕒")
                     .await;
@@ -843,7 +852,7 @@ async fn handle_message(
     .await
     {
         warn!(bot = %bot.name, error = %e, "turn failed");
-        if !pending.fast_lane {
+        if pending.work_lane {
             let _ = api
                 .set_reaction(pending.chat_id, pending.message_id, "⚠️")
                 .await;
@@ -1530,7 +1539,18 @@ async fn handle_turn(
     message_id: i64,
     text: &str,
 ) -> Result<()> {
-    handle_turn_inner(api, bot, env, chat_id, message_id, text, None, None).await
+    handle_turn_inner(
+        api,
+        bot,
+        env,
+        chat_id,
+        message_id,
+        text,
+        uses_work_lane(text),
+        None,
+        None,
+    )
+    .await
 }
 
 fn is_turn_cancelled(e: &Error) -> bool {
@@ -1545,11 +1565,11 @@ async fn handle_turn_inner(
     chat_id: i64,
     message_id: i64,
     text: &str,
+    work_lane: bool,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     coord: Option<BotTurnCoordinator>,
 ) -> Result<()> {
-    let fast_lane = uses_fast_lane(text);
-    if !fast_lane {
+    if work_lane {
         let _ = api.set_reaction(chat_id, message_id, "👀").await;
     }
     // Re-mark the turn pending under the current key: `handle_message`
@@ -1618,7 +1638,7 @@ async fn handle_turn_inner(
         })
         .await;
     }
-    if !fast_lane {
+    if work_lane {
         match &result {
             Ok(o) if o.helpers => {
                 let _ = api.set_reaction(chat_id, message_id, "✅").await;
@@ -1688,10 +1708,6 @@ fn fast_lane_model(text: &str) -> Option<String> {
     }
 }
 
-fn uses_fast_lane(text: &str) -> bool {
-    fast_lane_model(text).is_some()
-}
-
 /// `VERITY_FAST_MODEL` names the fast-lane model and overrides everything;
 /// `off`/`none`/empty disables the lane (every turn uses the configured
 /// model). Otherwise the `chat_model` setting wins, defaulting to
@@ -1711,11 +1727,172 @@ fn fast_model() -> Option<String> {
         .or_else(|| Some(crate::config::DEFAULT_CHAT_MODEL.into()))
 }
 
-/// Is this prompt clearly chitchat? Deliberately conservative — only
-/// short, single-line text with no markers, code, URLs, paths, or task
-/// vocabulary qualifies. A false negative just means the turn runs the
-/// full model, same as always; a false positive hands real work to the
-/// cheap model.
+/// Split text into lowercase alphanumeric words for deterministic lane
+/// classification. Punctuation never extends a word, so `reading` is not a
+/// `read` hit merely by substring accident (the stem rules below decide
+/// which inflections count).
+fn word_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Verb-stem hit: `fix` also covers `fixed`/`fixing`, but two-letter words
+/// such as `pr` stay exact so `probably` and `price` are not pull requests.
+fn stem_hit(words: &[String], stem: &str) -> bool {
+    words.iter().any(|w| {
+        if stem.len() <= 2 {
+            w == stem
+        } else {
+            w.starts_with(stem)
+        }
+    })
+}
+
+fn word_hit(words: &[String], word: &str) -> bool {
+    words.iter().any(|w| w == word)
+}
+
+fn phrase_hit(words: &[String], phrase: &str) -> bool {
+    let phrase_words: Vec<&str> = phrase.split_whitespace().collect();
+    !phrase_words.is_empty()
+        && words.windows(phrase_words.len()).any(|w| {
+            w.iter()
+                .map(String::as_str)
+                .eq(phrase_words.iter().copied())
+        })
+}
+
+/// Vocabulary that implies tools, files, git, delegation, external
+/// research, or operational state changes. Conversational/meta-writing
+/// verbs (`add`, `write`, `read`, `change`, …) are not enough on their own:
+/// "add capitalization" and "write shorter replies" are chat feedback, not
+/// work. They count only beside a concrete artifact/system object.
+fn has_work_vocabulary(text: &str) -> bool {
+    let words = word_tokens(text);
+    const STRONG_STEMS: &[&str] = &[
+        "build",
+        "fix",
+        "implement",
+        "port",
+        "refactor",
+        "deploy",
+        "debug",
+        "commit",
+        "push",
+        "merge",
+        "review",
+        "compile",
+        "install",
+        "backup",
+        "restart",
+        "shutdown",
+        "spawn",
+        "tell",
+        "send",
+        "snap",
+        "test",
+        "git",
+        "code",
+        "creat",
+        "delete",
+        "search",
+        "research",
+        "find",
+        "open",
+        "run",
+        "update",
+        "upgrade",
+        "edit",
+        "download",
+        "upload",
+        "fetch",
+        "clone",
+        "pull",
+    ];
+    if STRONG_STEMS.iter().any(|k| stem_hit(&words, k))
+        || word_hit(&words, "pr")
+        || phrase_hit(&words, "do it")
+    {
+        return true;
+    }
+
+    const SOFT_STEMS: &[&str] = &[
+        "add", "remove", "change", "write", "read", "check", "look", "show", "list", "make",
+    ];
+    if !SOFT_STEMS.iter().any(|k| stem_hit(&words, k)) {
+        return false;
+    }
+
+    const OBJECT_WORDS: &[&str] = &[
+        "file",
+        "files",
+        "code",
+        "codebase",
+        "bug",
+        "bugs",
+        "test",
+        "tests",
+        "repo",
+        "repository",
+        "project",
+        "feature",
+        "function",
+        "class",
+        "module",
+        "script",
+        "parser",
+        "docs",
+        "documentation",
+        "log",
+        "logs",
+        "disk",
+        "server",
+        "system",
+        "crate",
+        "rust",
+        "cargo",
+        "branch",
+        "diff",
+        "compiler",
+        "build",
+        "error",
+        "errors",
+        "verity",
+        "bridge",
+        "commit",
+        "pr",
+        "git",
+        "mcp",
+        "notion",
+        "photo",
+        "image",
+        "video",
+        "document",
+        "documents",
+        "backup",
+        "database",
+        "sqlite",
+        "rs",
+        "toml",
+        "json",
+        "py",
+        "js",
+        "ts",
+        "md",
+        "yaml",
+        "yml",
+    ];
+    OBJECT_WORDS.iter().any(|k| word_hit(&words, k))
+}
+
+/// Is this prompt clearly chitchat for model-routing purposes? Deliberately
+/// conservative — only short, single-line text with no markers, code, URLs,
+/// paths, or work vocabulary qualifies. A false negative just means the turn
+/// runs the full model, same as always; a false positive hands real work to
+/// the cheap model.
 fn quick_prompt(text: &str) -> bool {
     let t = text.trim();
     // file paths, incl. the attachment note
@@ -1732,62 +1909,28 @@ fn quick_prompt(text: &str) -> bool {
     {
         return false;
     }
+    !has_work_vocabulary(t)
+}
+
+/// Should the owner's message visibly occupy the work lane (🕒/👀/⚠️)?
+/// This is deliberately independent from `quick_prompt`: length, newlines,
+/// quoted context, and fast-model availability affect model routing, but they
+/// are not work. Reactions mean tools/files/delegation/research are likely;
+/// ordinary conversation — including feedback the main thread may persist
+/// with a memory marker — stays reaction-free.
+fn uses_work_lane(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
     let lower = t.to_lowercase();
-    // Vocabulary that implies tools, files, git, or state changes.
-    const HARD: &[&str] = &[
-        "build",
-        "fix",
-        "implement",
-        "port",
-        "refactor",
-        "deploy",
-        "debug",
-        "commit",
-        "push",
-        "merge",
-        "review",
-        "compile",
-        "install",
-        "remember",
-        "backup",
-        "restart",
-        "shutdown",
-        "spawn",
-        "tell ",
-        "send",
-        "snap",
-        "test",
-        " pr",
-        "git",
-        "code",
-        "write",
-        "creat",
-        "delete",
-        "check",
-        "look",
-        "search",
-        "find",
-        "read",
-        "open",
-        "run ",
-        "update",
-        "upgrade",
-        "edit",
-        "change",
-        "make ",
-        "do it",
-        "try",
-        "add ",
-        "remove",
-        "show",
-        "list",
-        "download",
-        "upload",
-        "fetch",
-        "clone",
-        "pull",
-    ];
-    !HARD.iter().any(|k| lower.contains(k))
+    t.starts_with('/')
+        || t.contains(":::")
+        || t.contains("```")
+        || lower.contains("http")
+        || lower.contains("www.")
+        || t.contains('/')
+        || has_work_vocabulary(t)
 }
 
 /// Compact a collected week/month transcript into a bounded deterministic
@@ -2317,6 +2460,10 @@ mod tests {
             "good morning, how are you?",
             "thanks!",
             "what's the capital of France",
+            "Yeah it's alright just add capitalization",
+            "don't write so long replies please that's too much reading",
+            "what gremlin",
+            "remember that I like pizza",
         ] {
             assert!(quick_prompt(t), "{t} should take the fast lane");
         }
@@ -2325,7 +2472,6 @@ mod tests {
             "fix the bug in bridge.rs",
             "can you check disk space",
             "send a photo",
-            "remember that I like pizza",
             "tell Healthity to say hi",
             "hi\nwhat's up",
             "look at /data/home/verity/src",
@@ -2336,6 +2482,73 @@ mod tests {
         ] {
             assert!(!quick_prompt(t), "{t} should keep the full model");
         }
+    }
+
+    #[test]
+    fn work_lane_separates_real_work_from_conversation() {
+        for t in [
+            "Yeah it's alright just add capitalization",
+            "don't write so long replies please that's too much reading",
+            "what gremlin",
+            "remember that I like pizza",
+            "a longer conversational note\nsplit across two lines",
+            "probably just a passing thought",
+        ] {
+            assert!(!uses_work_lane(t), "{t} should stay reaction-free");
+        }
+        for t in [
+            "fix the bug in bridge.rs",
+            "can you check disk space",
+            "read this file",
+            "write documentation for the parser",
+            "add a retry feature",
+            "look at bridge.rs",
+            "show the diff",
+            "search the web for rust async channels",
+            "tell Healthity to say hi",
+            "do it",
+            "look at /data/home/verity/src",
+            "https://example.com",
+        ] {
+            assert!(uses_work_lane(t), "{t} should keep the work reactions");
+        }
+    }
+
+    #[test]
+    fn coalesced_chat_burst_stays_off_the_work_lane() {
+        let batch = [
+            PendingMsg {
+                message_id: 1,
+                chat_id: 42,
+                text: "what gremlin".into(),
+                work_lane: uses_work_lane("what gremlin"),
+            },
+            PendingMsg {
+                message_id: 2,
+                chat_id: 42,
+                text: "yeah exactly".into(),
+                work_lane: uses_work_lane("yeah exactly"),
+            },
+        ];
+        let (_, _, combined) = crate::turn_coord::combine_messages(&batch);
+        assert!(combined.contains('\n'));
+        assert!(
+            !batch.iter().any(|m| m.work_lane),
+            "newline joining must not turn a chat burst into work"
+        );
+
+        let mixed = PendingMsg {
+            message_id: 3,
+            chat_id: 42,
+            text: "fix it".into(),
+            work_lane: uses_work_lane("fix it"),
+        };
+        assert!(
+            [batch[0].clone(), batch[1].clone(), mixed]
+                .iter()
+                .any(|m| m.work_lane),
+            "one work message in a burst keeps the whole turn on the work lane"
+        );
     }
 
     #[test]
@@ -2831,9 +3044,19 @@ second";
         };
         let api = BotApi::new("TESTTOKEN").with_base(&mock.base);
 
-        handle_turn(&api, &bot, &env, 4242, 42, "hello verity")
-            .await
-            .unwrap();
+        for (mid, text) in [
+            (42, "hello verity"),
+            (43, "Yeah it's alright just add capitalization"),
+            (
+                44,
+                "don't write so long replies please that's too much reading",
+            ),
+            (45, "what gremlin"),
+        ] {
+            handle_turn(&api, &bot, &env, 4242, mid, text)
+                .await
+                .unwrap();
+        }
 
         let calls = mock.calls.lock().unwrap();
         let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
@@ -2852,13 +3075,14 @@ second";
 
         let rich = calls
             .iter()
-            .find(|(m, _)| m == "sendRichMessage")
+            .filter(|(m, _)| m == "sendRichMessage")
+            .next_back()
             .expect("rich reply");
         let md = rich.1["rich_message"]["markdown"].as_str().unwrap_or("");
-        assert!(md.contains("heard: hello verity"), "reply body: {md}");
+        assert!(md.contains("heard: what gremlin"), "reply body: {md}");
         assert_eq!(
             rich.1["reply_parameters"]["message_id"].as_i64(),
-            Some(42),
+            Some(45),
             "reply_parameters: {}",
             rich.1
         );
