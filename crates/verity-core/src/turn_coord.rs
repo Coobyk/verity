@@ -113,7 +113,20 @@ impl BotTurnCoordinator {
     /// [`Self::mark_sending`] has been called the reply is already crossing
     /// the wire, so the message instead waits for the next immediate turn.
     pub fn push(&self, msg: PendingMsg) -> PushOutcome {
+        self.push_tracked(msg).0
+    }
+
+    /// Like [`Self::push`], but also reports whether the message had to
+    /// wait behind an occupied lane before its turn could start. The flag
+    /// is sampled under the same lock as the queue insert, so it cannot
+    /// race a lane opening or closing around the push itself.
+    pub fn push_tracked(&self, msg: PendingMsg) -> (PushOutcome, bool) {
         let mut inner = self.lock_inner();
+        // `generating` covers both the unsent-draft window and the
+        // reply-on-the-wire window; `delay_armed` means an interrupted
+        // batch is still sitting out its quiet window. Either way the new
+        // message cannot start until the lane frees.
+        let queued = inner.generating || inner.delay_armed;
         inner.pending.push_back(msg);
 
         let outcome = if inner.generating && !inner.sending {
@@ -134,7 +147,7 @@ impl BotTurnCoordinator {
 
         drop(inner);
         self.notify.notify_one();
-        outcome
+        (outcome, queued)
     }
 
     /// Mark the active reply as being sent to Telegram.
@@ -518,6 +531,38 @@ mod tests {
         let (batch, cancel_rx) = handle.await.unwrap();
         assert_eq!(batch, vec![msg(2, "second")]);
         assert!(!*cancel_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn push_tracked_flags_only_messages_that_wait_behind_a_busy_lane() {
+        let coord = BotTurnCoordinator::new(DelayPolicy::default());
+        // Idle lane: the message can start immediately — no queue mark.
+        assert_eq!(
+            coord.push_tracked(msg(1, "first")),
+            (PushOutcome::StartedImmediate, false)
+        );
+        // A batch is now generating: the next message must wait.
+        let (_, cancel_rx) = coord.next_batch(|| false).await;
+        assert_eq!(
+            coord.push_tracked(msg(2, "second")),
+            (PushOutcome::InterruptedGenerating, true)
+        );
+        assert!(*cancel_rx.borrow());
+        assert_eq!(
+            coord.push_tracked(msg(3, "third")),
+            (PushOutcome::InterruptedGenerating, true),
+            "the armed quiet window still counts as queued"
+        );
+
+        // Reply already on the wire: still queued, but no cancellation.
+        let coord = BotTurnCoordinator::new(DelayPolicy::default());
+        coord.push(msg(1, "first"));
+        let _ = coord.next_batch(|| false).await;
+        coord.mark_sending();
+        assert_eq!(
+            coord.push_tracked(msg(2, "second")),
+            (PushOutcome::StartedImmediate, true)
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The quiet-bot loop. Each registered bot long-polls its own Bot API
-//! updates; a work-lane DM from the owner gets: 🕒 while queued → 👀 →
+//! updates; a work-lane DM from the owner gets: ⏳ while queued → 👀 →
 //! typing → work → ✅ → rich replies (split at the 32k cap). Conversation
 //! skips reactions entirely, even when model routing chooses the full chat
 //! model instead of the cheap fast lane. No tool-call spam.
@@ -486,6 +486,16 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
                     // in-progress reaction and wait for the quiet window.
                     let _ = api.clear_reaction(chat_id, message_id).await;
                 } else {
+                    // The batch answers through its newest message only, so
+                    // 👀/✅ land there. Clear the queued-work ⏳ from the
+                    // rest — their turn never runs separately and the mark
+                    // would linger forever. (Skipped on cancel: requeued
+                    // messages are still waiting, so they keep the ⏳.)
+                    for m in batch.iter().take(batch.len().saturating_sub(1)) {
+                        if m.work_lane {
+                            let _ = api.clear_reaction(m.chat_id, m.message_id).await;
+                        }
+                    }
                     // Every message in a coalesced batch had its own pending
                     // record. The representative turn clears only the newest;
                     // sweep the rest once the combined answer is finished.
@@ -642,7 +652,17 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
             let (api, bot, env, coord) = (api.clone(), bot.clone(), env.clone(), coord.clone());
             inflight.spawn(async move {
                 if let Some(pending) = preprocess_message(&api, &bot, &env, msg).await {
-                    coord.push(pending);
+                    let queued_work = pending.work_lane;
+                    let (mid, cid) = (pending.message_id, pending.chat_id);
+                    let (_, queued) = coord.push_tracked(pending);
+                    // Lane-blocked work wears ⏳ until its turn starts and
+                    // `handle_turn_inner` swaps in 👀. The flag is sampled
+                    // inside the coordinator's lock, so it can't race the
+                    // lane opening; the reaction lands on this message
+                    // only, away from the active turn's 👀/✅.
+                    if queued && queued_work {
+                        let _ = api.set_reaction(cid, mid, "⏳").await;
+                    }
                 }
             });
         }
@@ -835,7 +855,7 @@ async fn handle_message(
         Err(_) => {
             if pending.work_lane {
                 let _ = api
-                    .set_reaction(pending.chat_id, pending.message_id, "🕒")
+                    .set_reaction(pending.chat_id, pending.message_id, "⏳")
                     .await;
             }
             sem.acquire_owned().await.ok()
@@ -1912,7 +1932,7 @@ fn quick_prompt(text: &str) -> bool {
     !has_work_vocabulary(t)
 }
 
-/// Should the owner's message visibly occupy the work lane (🕒/👀/⚠️)?
+/// Should the owner's message visibly occupy the work lane (⏳/👀/⚠️)?
 /// This is deliberately independent from `quick_prompt`: length, newlines,
 /// quoted context, and fast-model availability affect model routing, but they
 /// are not work. Reactions mean tools/files/delegation/research are likely;
@@ -2852,7 +2872,7 @@ second";
         assert_eq!(pending, vec![(42, Some(4242), "queued hello".into())]);
     }
 
-    /// Queued work is recorded in sqlite and wears 🕒 until a lane opens;
+    /// Queued work is recorded in sqlite and wears ⏳ until a lane opens;
     /// `handle_turn` replaces it with 👀 when the turn actually starts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_work_turn_wears_clock_until_started() {
@@ -2904,7 +2924,7 @@ second";
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let clocked = mock.calls.lock().unwrap().iter().any(|(m, b)| {
-                    m == "setMessageReaction" && b["reaction"][0]["emoji"].as_str() == Some("🕒")
+                    m == "setMessageReaction" && b["reaction"][0]["emoji"].as_str() == Some("⏳")
                 });
                 if clocked {
                     break;
@@ -2922,7 +2942,7 @@ second";
             .filter(|(m, _)| m == "setMessageReaction")
             .filter_map(|(_, b)| b["reaction"][0]["emoji"].as_str().map(str::to_string))
             .collect();
-        assert_eq!(reactions, ["🕒"], "queued work should wear only 🕒");
+        assert_eq!(reactions, ["⏳"], "queued work should wear only ⏳");
         assert!(!task.is_finished());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
