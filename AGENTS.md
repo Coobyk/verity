@@ -2,7 +2,7 @@
 
 Telegram bots as AI teammates. Each bot is a real Telegram bot living in
 DMs with the owner's user account; incoming messages run through a local
-agent harness (Devin over ACP by default) and the bot replies. One
+agent harness (Agentastic Code Free High over ACP by default) and the bot replies. One
 machine, one owner — DMs from anyone else are ignored.
 
 ## Workspace layout
@@ -50,17 +50,19 @@ used to carry drifting copies).
 ## Architecture rules that matter
 
 - **Single persistent ACP session per bot** (`(spec, bot)`). `harness.rs`
-  keeps one `devin acp` process per bot lane and reuses its session. Model
-  switches happen dynamically over ACP `session/set_config_option`
-  (`swe-2-1-high` maps to `model = "swe-2-1-medium"` +
-  `thought_level = "high"`). The first turn carries the full system prompt;
+  keeps one `agentastic acp` process per bot lane and reuses its session.
+  Model switches happen dynamically over ACP `session/set_config_option`;
+  `agentastic:code-free-high` maps to `model = "agentastic:code-free"` +
+  the agent's reasoning option (`reasoning_effort` on Agentastic,
+  `thought_level` on Devin, resolved from the advertised option
+  category). The first turn carries the full system prompt;
   later turns send only the new user message. Errors/timeouts poison the
   session so it respawns with full context. Don't reintroduce per-turn
   spawns or per-model lanes.
-- **One main conversational thread + SWE-2.1-high subagents.** The main
+- **One main conversational thread + work-model subagents.** The main
   thread chats naturally and keeps full continuity; all real work —
   coding, self-edits, Notion/MCP queries, web research, file work — is
-  delegated to parallel **SWE-2.1-high** subagents. Don't turn the owner's
+  delegated to parallel **Agentastic Code Free High** subagents. Don't turn the owner's
   DM into a raw coding transcript.
 - **Zero visible slash commands.** Bots call `deleteMyCommands` on boot;
   only hidden dev commands exist (`/reset`, `/clear`, `/backup`,
@@ -71,10 +73,11 @@ used to carry drifting copies).
   `summaries/YYYY-Www.md`, and monthly summaries at `summaries/<month>.md`.
   History is searchable and auto-compacted; don't replace it with
   sqlite-only memory or unbounded prompt transcripts.
-- **3-retry crash limit + SWE-2.1-high crash watcher.** The supervisor
+- **3-retry crash limit + Agentastic crash watcher.** The supervisor
   retries a crashing bridge 3 times, then declares it dead and runs
-  SWE-2.1-high (with subagents) to write a death report and DM it to the
-  owner. Keep reports in `deaths/` actionable and private.
+  the work model (Agentastic Code Free High, with subagents) to write a
+  death report and DM it to the owner. Keep reports in `deaths/`
+  actionable and private.
 - **Per-bot workspace folders.** Bot turns run in `~/verity/bots/<slug>/`;
   the self-edit repo stays at `~/verity`. Scratch work belongs in the bot
   workspace; Verity behavior changes belong in the public repo and follow
@@ -97,9 +100,9 @@ used to carry drifting copies).
 - **Pending turns**: every incoming message is written to sqlite before
   the turn starts; on boot the bridge re-runs leftovers. Keep it so.
 - **Models are free-tier only** unless the user explicitly says
-  otherwise: work/subagent default `swe-2-1-high`, chat default
-  `swe-2-flash-medium` (fast-lane heuristic `quick_prompt` in bridge.rs
-  decides). Never default to lightning/paid variants.
+  otherwise: work/subagent default `agentastic:code-free-high`, chat
+  default `agentastic:code-free-low` (fast-lane heuristic `quick_prompt`
+  in bridge.rs decides). Never default to lightning/paid variants.
 - **Settings keys** live once in `verity_core::config::SETTINGS`; the
   CLI menu (`verity settings`), Telegram `/settings` + `/set`, and the
   GUI settings screen all edit through `Config::get/set` — add new keys
@@ -113,10 +116,10 @@ used to carry drifting copies).
 ## Work-mode delegation
 
 - The main conversational thread answers small talk and quick questions
-  directly. Real work is delegated to parallel **SWE-2.1-high** subagents;
-  those agents are welcome — encouraged — to spawn further subagents as a
-  task needs, in parallel where independent. Use swe-2-flash only for
-  trivial lookups.
+  directly. Real work is delegated to parallel **Agentastic Code Free
+  High** subagents; those agents are welcome — encouraged — to spawn
+  further subagents as a task needs, in parallel where independent. Use
+  `agentastic:code-free-low` only for trivial lookups.
 - Keep the user-facing reply chat-casual while work runs; don't paste
   delegate transcripts into the DM unless the owner asks.
 

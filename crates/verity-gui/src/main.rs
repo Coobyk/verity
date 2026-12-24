@@ -75,6 +75,14 @@ fn harness(
 fn sample_harnesses() -> Vec<HarnessInfo> {
     vec![
         harness(
+            "agentastic",
+            "agentastic — Agentastic Code Free High over ACP",
+            "agentastic",
+            true,
+            false,
+            "installed",
+        ),
+        harness(
             "devin",
             "devin — Devin over ACP",
             "devin",
@@ -127,7 +135,7 @@ fn wizard_base(s: &mut State) {
 fn scene_wizard_harness(s: &mut State) {
     wizard_base(s);
     s.setup.step = ui::WizardStep::Harness;
-    s.setup.harness = "devin".into();
+    s.setup.harness = "agentastic".into();
 }
 
 fn scene_wizard_source(s: &mut State) {

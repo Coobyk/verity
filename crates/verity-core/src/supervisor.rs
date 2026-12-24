@@ -17,6 +17,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
 use tracing::{info, warn};
 
+use crate::botapi::BotApi;
+use crate::config::Config;
+use crate::store::Store;
 use crate::{deathwatch, liveness, Error, Result};
 
 const HEARTBEAT_CHECK: Duration = Duration::from_secs(10);
@@ -45,6 +48,7 @@ pub async fn run(opts: Options) -> Result<()> {
     if let Some(every) = opts.self_update_every {
         spawn_self_update(every);
     }
+    spawn_death_watch();
 
     let mut backoff = RESTART_MIN;
     let mut consecutive_crashes = 0_u32;
@@ -334,6 +338,47 @@ async fn journal_tail() -> String {
         &["--user", "-u", "verity.service", "-n", "80", "--no-pager"],
     )
     .await
+}
+
+fn spawn_death_watch() {
+    tokio::spawn(async move {
+        let cfg = match Config::load() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                warn!(error = %e, "death-watch disabled: config unavailable");
+                return;
+            }
+        };
+        let owner = match deathwatch::resolve_owner_id(&cfg).await {
+            Ok(owner) => owner,
+            Err(e) => {
+                warn!(error = %e, "death-watch disabled: cannot resolve owner");
+                return;
+            }
+        };
+        let store = match Config::db_path().and_then(|path| Store::open(&path)) {
+            Ok(store) => store,
+            Err(e) => {
+                warn!(error = %e, "death-watch disabled: database unavailable");
+                return;
+            }
+        };
+        let bot = match deathwatch::report_bot(&store) {
+            Ok(Some(bot)) => bot,
+            Ok(None) => {
+                warn!("death-watch disabled: no bots registered");
+                return;
+            }
+            Err(e) => {
+                warn!(error = %e, "death-watch disabled: bot lookup failed");
+                return;
+            }
+        };
+        info!(bot = %bot.name, "death-watch started");
+        if let Err(e) = deathwatch::watch(&BotApi::new(&bot.token), owner).await {
+            warn!(error = %e, "death-watch stopped");
+        }
+    });
 }
 
 fn spawn_self_update(every: Duration) {

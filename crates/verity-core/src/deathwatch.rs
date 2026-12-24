@@ -4,7 +4,8 @@
 //! new reports into the owner's DM as documents; filenames already sent are
 //! tracked in `~/.local/state/verity-deaths-sent` so restarts never repost.
 //! Supervisor crash-limit deaths are investigated by a one-shot ACP agent
-//! running SWE-2.1-high before the report is written and sent.
+//! running the configured work model (Agentastic Code Free High by
+//! default) before the report is written and sent.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -20,15 +21,12 @@ use tracing::warn;
 use crate::botapi::BotApi;
 use crate::config::Config;
 use crate::mtproto::Tg;
-use crate::store::Store;
+use crate::store::{Bot, Store};
 use crate::{Error, Result};
 
-/// `devin acp` exposes SWE-2.1-high as the swe-2-1-medium model with
-/// `thought_level` set to high; passing `swe-2-1-high` as the model itself
-/// is rejected. Keep both halves together anywhere a death investigator
-/// session is configured.
-pub const CRASH_REPORT_MODEL: &str = "swe-2-1-medium";
-pub const CRASH_REPORT_THOUGHT_LEVEL: &str = "high";
+/// The crash investigator runs the same work model the bots use; the
+/// model/effort split is resolved by [`crate::harness::acp_model_config`]
+/// because each ACP agent names them differently.
 pub const CRASH_REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 
 const STDERR_CAPTURE_LIMIT: usize = 16 * 1024;
@@ -72,6 +70,19 @@ fn mark_sent(name: &str) {
     if let Err(e) = append_sent_to(&sent_ledger_path(), name) {
         warn!(error = %e, "could not mark death report as sent");
     }
+}
+
+/// The bot that delivers death reports: the roster's Healthity bot when
+/// registered, otherwise the lead bot.
+pub fn report_bot(store: &Store) -> Result<Option<Bot>> {
+    if let Some(bot) = store
+        .list_bots()?
+        .into_iter()
+        .find(|b| b.name.eq_ignore_ascii_case("healthity"))
+    {
+        return Ok(Some(bot));
+    }
+    store.primary_bot()
 }
 
 /// Watch the deaths dir forever, sending each new `*.md` to `owner` as
@@ -248,7 +259,27 @@ fn crash_report_argv() -> Vec<String> {
         .ok()
         .map(|v| v.split_whitespace().map(String::from).collect())
         .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| vec!["devin".into(), "acp".into()])
+        .unwrap_or_else(|| match find_bin("agentastic") {
+            Some(bin) => vec![bin, "acp".into()],
+            None => vec!["devin".into(), "acp".into()],
+        })
+}
+
+/// Absolute path of a binary, honouring PATH and the per-user Agentastic
+/// install directory that service managers often leave out of PATH.
+fn find_bin(bin: &str) -> Option<String> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        if let Some(dir) = std::env::split_paths(&paths).find(|dir| {
+            dir.join(bin).is_file()
+                || (cfg!(windows) && dir.join(format!("{bin}.exe")).is_file())
+        }) {
+            return Some(dir.join(bin).to_string_lossy().into_owned());
+        }
+    }
+    let candidate = dirs::home_dir()?.join(".agentastic/bin").join(bin);
+    candidate
+        .is_file()
+        .then(|| candidate.to_string_lossy().into_owned())
 }
 
 fn clip(s: &str, max_chars: usize) -> String {
@@ -348,8 +379,7 @@ pub async fn write_and_send_crash_report(ctx: &CrashContext) -> Result<PathBuf> 
 async fn send_crash_report(path: &Path, ctx: &CrashContext) -> Result<()> {
     let cfg = Config::load()?;
     let owner = resolve_owner_id(&cfg).await?;
-    let bot = Store::open(&Config::db_path()?)?
-        .primary_bot()?
+    let bot = report_bot(&Store::open(&Config::db_path()?)?)?
         .ok_or_else(|| Error::Other("no bots registered — cannot send crash report".into()))?;
     send_crash_report_with(&BotApi::new(&bot.token), owner, path, ctx).await
 }
@@ -378,7 +408,7 @@ fn explicit_owner_id(cfg: &Config) -> Option<i64> {
     })
 }
 
-async fn resolve_owner_id(cfg: &Config) -> Result<i64> {
+pub(crate) async fn resolve_owner_id(cfg: &Config) -> Result<i64> {
     if let Some(id) = explicit_owner_id(cfg) {
         return Ok(id);
     }
@@ -649,22 +679,42 @@ async fn run_acp_investigator(
         if sess.session_id.is_null() {
             return Err(Error::Harness("acp session/new: no sessionId".into()));
         }
+        let options = result["configOptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let work_model = Config::load().unwrap_or_default().work_model();
+        let (model, level) = crate::harness::acp_model_config(&work_model);
         let session_id = sess.session_id.clone();
         acp_request(
             &mut sess,
             "session/set_config_option",
-            json!({"sessionId": session_id, "configId": "model", "value": CRASH_REPORT_MODEL}),
+            json!({"sessionId": session_id, "configId": "model", "value": model}),
             &mut throwaway,
         )
         .await?;
-        let session_id = sess.session_id.clone();
-        acp_request(
-            &mut sess,
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": "thought_level", "value": CRASH_REPORT_THOUGHT_LEVEL}),
-            &mut throwaway,
-        )
-        .await?;
+        if let Some(level) = level {
+            // Agents name the reasoning-level option differently
+            // (`thought_level` on Devin, `reasoning_effort` on Agentastic).
+            let thought_id = options
+                .iter()
+                .find(|option| option["category"].as_str() == Some("thought_level"))
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|option| option["id"].as_str() == Some("thought_level"))
+                })
+                .and_then(|option| option["id"].as_str())
+                .unwrap_or("thought_level");
+            let session_id = sess.session_id.clone();
+            acp_request(
+                &mut sess,
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": thought_id, "value": level}),
+                &mut throwaway,
+            )
+            .await?;
+        }
         let mut acc = ReplyAccumulator::new();
         let session_id = sess.session_id.clone();
         acp_request(
@@ -784,10 +834,37 @@ mod tests {
     }
 
     #[test]
-    fn crash_report_model_is_swe_21_high_split() {
-        assert_eq!(CRASH_REPORT_MODEL, "swe-2-1-medium");
-        assert_eq!(CRASH_REPORT_THOUGHT_LEVEL, "high");
+    fn crash_report_timeout_is_three_minutes() {
         assert_eq!(CRASH_REPORT_TIMEOUT, Duration::from_secs(180));
+    }
+
+    fn bot_record(name: &str) -> Bot {
+        Bot {
+            name: name.into(),
+            token: format!("token-{name}"),
+            username: Some(format!("{}_bot", name.to_lowercase())),
+            instructions: String::new(),
+            provider: "echo".into(),
+            model: None,
+            greeting: None,
+        }
+    }
+
+    #[test]
+    fn report_bot_prefers_healthity_over_primary() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        assert!(report_bot(&store).unwrap().is_none());
+
+        store.add_bot(&bot_record("Verity")).unwrap();
+        assert_eq!(report_bot(&store).unwrap().unwrap().name, "Verity");
+
+        store.add_bot(&bot_record("Healthity")).unwrap();
+        assert_eq!(report_bot(&store).unwrap().unwrap().name, "Healthity");
+
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.add_bot(&bot_record("healthity")).unwrap();
+        store.add_bot(&bot_record("Verity")).unwrap();
+        assert_eq!(report_bot(&store).unwrap().unwrap().name, "healthity");
     }
 
     #[test]
@@ -920,7 +997,7 @@ read new
 case "$new" in *'"method":"session/new"'*) ;; *) exit 12;; esac
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sid"}}'
 read model
-case "$model" in *'"configId":"model"'*'"value":"swe-2-1-medium"'*) ;; *) exit 13;; esac
+case "$model" in *'"configId":"model"'*) ;; *) exit 13;; esac
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
 read thought
 case "$thought" in *'"configId":"thought_level"'*'"value":"high"'*) ;; *) exit 14;; esac

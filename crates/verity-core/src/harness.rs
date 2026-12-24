@@ -101,7 +101,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          \n\
          Delegation rule: answer chat and quick questions directly. For any real work — coding, self-edits, \
          research, web searching, file analysis, checking Notion/Calendar/GitHub/Gmail/Slack/Linear or other \
-         MCP-backed services — delegate to subagents running SWE-2.1-high. Spawn as many parallel subagents \
+         MCP-backed services — delegate to subagents running the work model (Agentastic Code Free High). Spawn as many parallel subagents \
          as the task needs, wait for them, then synthesize the result back here in your own casual voice. \
          Do not narrate internal orchestration unless it helps the user.\n\
          \n\
@@ -391,20 +391,7 @@ impl AcpHarness {
             .argv
             .split_first()
             .ok_or_else(|| Error::Harness("empty acp: provider spec".into()))?;
-        let mut args: Vec<String> = args.to_vec();
-        if let Some(m) = &ctx.model {
-            let mut i = 0;
-            while i < args.len() {
-                if args[i] == "--model" && i + 1 < args.len() {
-                    args.drain(i..=i + 1);
-                } else if args[i].starts_with("--model=") {
-                    args.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            args.extend(["--model".into(), m.clone()]);
-        }
+        let args: Vec<String> = args.to_vec();
         let key = format!("{}\u{1f}{}", self.argv.join(" "), ctx.bot_name);
         let mcp_fingerprint = mcp_fingerprint(&ctx.mcp_servers);
         let slot = {
@@ -425,7 +412,7 @@ impl AcpHarness {
             }
         }
         if guard.is_none() {
-            match spawn_live(bin, &args, &ctx.cwd, &ctx.mcp_servers, ctx.model.as_deref()).await {
+            match spawn_live(bin, &args, &ctx.cwd, &ctx.mcp_servers).await {
                 Ok(sess) => *guard = Some(sess),
                 Err(e) => return Err(e),
             }
@@ -472,22 +459,58 @@ impl AcpHarness {
     }
 }
 
-/// Translate Verity's user-facing model names into the two-dimensional
-/// model/thought-level pair exposed by `devin acp` config options.
+/// Translate Verity's user-facing model names into the model id and
+/// optional reasoning level an ACP agent exposes through config options.
+///
+/// Devin carries reasoning on a separate `swe-2-1-medium` model plus a
+/// `thought_level` option, so its names collapse to the base model.
+/// Agentastic exposes `agentastic:code-free` with a `reasoning_effort`
+/// option; `agentastic:code-free-high` splits into that pair. Anything
+/// else is passed through as a plain model id.
 pub fn acp_model_config(model: &str) -> (&str, Option<&str>) {
     match model {
         "swe-2-1-low" => ("swe-2-1-medium", Some("low")),
         "swe-2-1-high" => ("swe-2-1-medium", Some("high")),
         "swe-2-1-xhigh" => ("swe-2-1-medium", Some("xhigh")),
         "swe-2-1-max" => ("swe-2-1-medium", Some("max")),
-        other => (other, None),
+        other => match other.rsplit_once('-') {
+            Some((base, level))
+                if base.starts_with("agentastic:")
+                    && matches!(level, "none" | "low" | "medium" | "high" | "xhigh" | "max") =>
+            {
+                (base, Some(level))
+            }
+            _ => (other, None),
+        },
     }
 }
 
+/// The config option that carries reasoning level. Agents spell the id
+/// differently (`thought_level` on Devin, `reasoning_effort` on
+/// Agentastic) but all tag it with the ACP `thought_level` category.
+fn thought_config_id(options: &[serde_json::Value]) -> Option<String> {
+    options
+        .iter()
+        .find(|option| option["category"].as_str() == Some("thought_level"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option["id"].as_str() == Some("thought_level"))
+        })
+        .and_then(|option| option["id"].as_str())
+        .map(str::to_string)
+}
+
+fn option_value(options: &[serde_json::Value], id: &str) -> Option<String> {
+    options
+        .iter()
+        .find(|option| option["id"].as_str() == Some(id))
+        .and_then(|option| option["currentValue"].as_str())
+        .map(str::to_string)
+}
+
 async fn ensure_acp_model(sess: &mut LiveAcp, want: &str) {
-    if sess.current_model.as_deref() == Some(want) {
-        return;
-    }
+    let (model, level) = acp_model_config(want);
     if !sess.supports_model_switch {
         tracing::debug!(
             model = want,
@@ -495,40 +518,46 @@ async fn ensure_acp_model(sess: &mut LiveAcp, want: &str) {
         );
         return;
     }
-    let (model, thought_level) = acp_model_config(want);
     let mut throwaway = ReplyAccumulator::new();
     let noop = Activity::default();
-    let model_result = acp_request(
-        sess,
-        "session/set_config_option",
-        json!({"configId": "model", "value": model}),
-        &mut throwaway,
-        &noop,
-        None,
-        None,
-    )
-    .await;
-    if let Err(e) = model_result {
-        tracing::warn!(model = want, error = %e, "acp model switch rejected");
-        return;
-    }
-    if let Some(level) = thought_level {
-        let thought_result = acp_request(
+    if sess.current_model.as_deref() != Some(model) {
+        let model_result = acp_request(
             sess,
             "session/set_config_option",
-            json!({"configId": "thought_level", "value": level}),
+            json!({"configId": "model", "value": model}),
             &mut throwaway,
             &noop,
             None,
             None,
         )
         .await;
-        if let Err(e) = thought_result {
-            tracing::warn!(model = want, error = %e, "acp thought-level switch rejected");
+        if let Err(e) = model_result {
+            tracing::warn!(model = want, error = %e, "acp model switch rejected");
             return;
         }
+        sess.current_model = Some(model.to_string());
     }
-    sess.current_model = Some(want.to_string());
+    let Some(level) = level else {
+        return;
+    };
+    let thought_id = sess.thought_option.clone().unwrap_or_else(|| "thought_level".into());
+    if sess.current_thought.as_deref() == Some(level) {
+        return;
+    }
+    let thought_result = acp_request(
+        sess,
+        "session/set_config_option",
+        json!({"configId": thought_id, "value": level}),
+        &mut throwaway,
+        &noop,
+        None,
+        None,
+    )
+    .await;
+    match thought_result {
+        Ok(_) => sess.current_thought = Some(level.to_string()),
+        Err(e) => tracing::warn!(model = want, error = %e, "acp reasoning-level switch rejected"),
+    }
 }
 
 /// A live ACP agent process hosting one reusable session.
@@ -542,10 +571,14 @@ struct LiveAcp {
     next_id: u64,
     /// True once the first (full-context) prompt has completed.
     greeted: bool,
-    /// Verity-facing model currently active on this session.
+    /// Agent model currently active on this session, as advertised.
     current_model: Option<String>,
+    /// Reasoning level currently active (the agent's own option value).
+    current_thought: Option<String>,
     /// Whether the agent advertised a `model` session config option.
     supports_model_switch: bool,
+    /// Agent-specific id of the reasoning-level config option.
+    thought_option: Option<String>,
     /// Canonical JSON fingerprint of the MCP server list at spawn time.
     mcp_fingerprint: String,
     /// A cancellation whose prompt response arrived within the grace
@@ -649,14 +682,37 @@ fn mcp_fingerprint(servers: &[serde_json::Value]) -> String {
 
 /// Spawn the agent process and run the initialize + session/new
 /// handshake. Anything after this point is just `session/prompt`.
+/// Resolve a bare agent binary the way an interactive shell would.
+/// service managers often run with a short PATH that misses per-user
+/// install directories (notably `~/.agentastic/bin`), so fall back there
+/// when the bare name isn't on PATH.
+fn resolved_bin(bin: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(bin);
+    if path.components().count() > 1 {
+        return path.to_path_buf();
+    }
+    let on_path = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+        .unwrap_or(false);
+    if !on_path {
+        if let Some(home) = dirs::home_dir() {
+            let candidate = home.join(".agentastic/bin").join(bin);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 async fn spawn_live(
     bin: &str,
     args: &[String],
     cwd: &std::path::Path,
     mcp_servers: &[serde_json::Value],
-    initial_model: Option<&str>,
 ) -> Result<LiveAcp> {
-    let mut cmd = Command::new(bin);
+    let bin_path = resolved_bin(bin);
+    let mut cmd = Command::new(&bin_path);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
@@ -692,8 +748,10 @@ async fn spawn_live(
         session_id: serde_json::Value::Null,
         next_id: 0,
         greeted: false,
-        current_model: initial_model.map(str::to_string),
+        current_model: None,
+        current_thought: None,
         supports_model_switch: false,
+        thought_option: None,
         mcp_fingerprint: mcp_fingerprint(mcp_servers),
         cancelled_cleanly: false,
         stderr_buf,
@@ -727,11 +785,19 @@ async fn spawn_live(
     if sess.session_id.is_null() {
         return Err(Error::Harness("acp session/new: no sessionId".into()));
     }
-    sess.supports_model_switch = result["configOptions"]
+    let options = result["configOptions"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .cloned()
+        .unwrap_or_default();
+    sess.supports_model_switch = options
+        .iter()
         .any(|option| option["id"].as_str() == Some("model"));
+    sess.current_model = option_value(&options, "model");
+    sess.thought_option = thought_config_id(&options);
+    sess.current_thought = sess
+        .thought_option
+        .as_deref()
+        .and_then(|id| option_value(&options, id));
     Ok(sess)
 }
 
@@ -1510,7 +1576,7 @@ echo '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
         assert_eq!(strip_thinking("plain"), "plain");
     }
     #[test]
-    fn acp_model_config_maps_devin_thought_levels() {
+    fn acp_model_config_maps_reasoning_levels() {
         assert_eq!(
             acp_model_config("swe-2-1-high"),
             ("swe-2-1-medium", Some("high"))
@@ -1531,11 +1597,41 @@ echo '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
             acp_model_config("swe-2-flash-medium"),
             ("swe-2-flash-medium", None)
         );
+        assert_eq!(
+            acp_model_config("agentastic:code-free-high"),
+            ("agentastic:code-free", Some("high"))
+        );
+        assert_eq!(
+            acp_model_config("agentastic:code-free-low"),
+            ("agentastic:code-free", Some("low"))
+        );
+        assert_eq!(
+            acp_model_config("agentastic:code-free"),
+            ("agentastic:code-free", None)
+        );
+    }
+
+    #[test]
+    fn thought_config_id_follows_the_advertised_category() {
+        let agentastic = [json!({
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "type": "select"
+        })];
+        assert_eq!(thought_config_id(&agentastic).as_deref(), Some("reasoning_effort"));
+        let devin = [json!({"id": "thought_level", "type": "select"})];
+        assert_eq!(thought_config_id(&devin).as_deref(), Some("thought_level"));
+        assert_eq!(thought_config_id(&[]), None);
     }
 
     #[cfg(unix)]
     fn logging_acp_script(log: &std::path::Path) -> String {
-        r##"log='__LOG__'
+        logging_acp_script_with_thought(log, "thought_level")
+    }
+
+    #[cfg(unix)]
+    fn logging_acp_script_with_thought(log: &std::path::Path, thought_id: &str) -> String {
+        let script = r##"log='__LOG__'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$log"
   rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1544,7 +1640,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$rid"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"mock-session","configOptions":[{"id":"model","type":"select","currentValue":"swe-2-flash-medium","options":[]},{"id":"thought_level","type":"select","currentValue":"medium","options":[]}]}}\n' "$rid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"mock-session","configOptions":[{"id":"model","type":"select","currentValue":"swe-2-flash-medium","options":[]},{"id":"__THOUGHT__","category":"thought_level","type":"select","currentValue":"medium","options":[]}]}}\n' "$rid"
       ;;
     *'"method":"session/set_config_option"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$rid"
@@ -1555,8 +1651,10 @@ while IFS= read -r line; do
       ;;
   esac
 done
-"##
-        .replace("__LOG__", &log.display().to_string())
+"##;
+        script
+            .replace("__LOG__", &log.display().to_string())
+            .replace("__THOUGHT__", thought_id)
     }
 
     #[cfg(unix)]
@@ -1616,6 +1714,34 @@ done
             contents.matches("\"sessionId\":\"mock-session\"").count(),
             4
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_reasoning_switch_uses_agentastic_option_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests.jsonl");
+        let script = logging_acp_script_with_thought(&log, "reasoning_effort");
+        let harness = AcpHarness {
+            argv: vec!["sh".into(), "-c".into(), script],
+        };
+        let bot = "acp-agentastic-effort-test";
+        let mut ctx = test_ctx(dir.path().into());
+        ctx.bot_name = bot.into();
+        ctx.model = Some("agentastic:code-free-high".into());
+        harness.run_turn(&ctx, "one").await.unwrap();
+        reset_bot_sessions(bot).await;
+
+        let contents = std::fs::read_to_string(log).unwrap();
+        assert!(
+            contents.contains("\"configId\":\"model\"") && contents.contains("\"value\":\"agentastic:code-free\""),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("\"configId\":\"reasoning_effort\"") && contents.contains("\"value\":\"high\""),
+            "{contents}"
+        );
+        assert!(!contents.contains("\"configId\":\"thought_level\""), "{contents}");
     }
 
     #[cfg(unix)]

@@ -224,6 +224,14 @@ fn probe_harnesses() -> Vec<HarnessInfo> {
     let pirs_found = on_path("pirs");
     vec![
         HarnessInfo {
+            id: "agentastic".into(),
+            label: "agentastic — Agentastic Code Free High over ACP".into(),
+            bin: "agentastic".into(),
+            installed: on_path("agentastic"),
+            installable: false,
+            note: "releases.agentastic.ai/agent/install.sh".into(),
+        },
+        HarnessInfo {
             id: "devin".into(),
             label: "devin — Devin over ACP".into(),
             bin: "devin".into(),
@@ -1111,7 +1119,7 @@ mod tests {
     #[test]
     fn probe_harnesses_covers_known_harnesses() {
         let items = probe_harnesses();
-        for id in ["devin", "pi", "echo", "claude-code-acp", "codex"] {
+        for id in ["agentastic", "devin", "pi", "echo", "claude-code-acp", "codex"] {
             assert!(
                 items.iter().any(|h| h.id == id),
                 "missing harness entry {id}"

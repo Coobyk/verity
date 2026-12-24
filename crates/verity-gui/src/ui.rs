@@ -21,7 +21,7 @@ macro_rules! c {
     };
 }
 
-const HARNESS_IDS: [&str; 6] = ["devin", "pi", "echo", "claude-code-acp", "codex", "custom"];
+const HARNESS_IDS: [&str; 7] = ["agentastic", "devin", "pi", "echo", "claude-code-acp", "codex", "custom"];
 
 #[derive(Clone)]
 enum MathEntry {
@@ -330,7 +330,7 @@ impl Default for SetupState {
             open: false,
             skipped: false,
             step: WizardStep::Harness,
-            harness: "devin".into(),
+            harness: "agentastic".into(),
             harnesses: Vec::new(),
             installing: None,
             pi_bin: TextEdit::new("pi"),
@@ -964,6 +964,7 @@ fn cancel_wizard(s: &mut State) {
 
 fn provider_for(s: &State) -> String {
     match s.setup.harness.as_str() {
+        "agentastic" => "acp:agentastic acp".into(),
         "devin" => "acp:devin acp".into(),
         "pi" => "pi".into(),
         "echo" => "echo".into(),

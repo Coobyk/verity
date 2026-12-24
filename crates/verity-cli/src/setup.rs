@@ -142,19 +142,26 @@ pub async fn run() -> Result<()> {
 
     // ── Step 3: harness ─────────────────────────────────────────────
     println!("── step 3/4: which agent harness should bots use?");
-    println!("   1) devin — Devin over ACP (default)");
-    println!("   2) pi    — the pi agent CLI");
-    println!("   3) echo  — echo test harness, no agent (plumbing check)");
-    println!("   4) acp   — any other ACP-speaking agent CLI (claude-code-acp, codex acp, …)");
+    println!("   1) agentastic — Agentastic Code Free High over ACP (default)");
+    println!("   2) devin      — Devin over ACP");
+    println!("   3) pi         — the pi agent CLI");
+    println!("   4) echo       — echo test harness, no agent (plumbing check)");
+    println!("   5) acp        — any other ACP-speaking agent CLI (claude-code-acp, codex acp, …)");
     let provider = loop {
-        match ask("choose 1-4 [1]")?.as_str() {
-            "" | "1" | "devin" => {
+        match ask("choose 1-5 [1]")?.as_str() {
+            "" | "1" | "agentastic" => {
+                if !on_path("agentastic") {
+                    println!("   warning: `agentastic` is not on PATH — install it from https://releases.agentastic.ai/agent/install.sh before serving");
+                }
+                break "acp:agentastic acp".to_string();
+            }
+            "2" | "devin" => {
                 if !on_path("devin") {
                     println!("   warning: `devin` is not on PATH — install it from https://cli.devin.ai before serving");
                 }
                 break "acp:devin acp".to_string();
             }
-            "2" | "pi" => {
+            "3" | "pi" => {
                 let default_bin = cfg.pi_bin.clone().unwrap_or_else(|| "pi".into());
                 let bin = {
                     let s = ask(&format!("pi binary [{default_bin}]"))?;
@@ -171,8 +178,8 @@ pub async fn run() -> Result<()> {
                 }
                 break "pi".to_string();
             }
-            "3" | "echo" => break "echo".to_string(),
-            "4" | "acp" => {
+            "4" | "echo" => break "echo".to_string(),
+            "5" | "acp" => {
                 let spec = ask_required("acp command (e.g. claude-code-acp or `pi --acp`)")?;
                 let bin = spec.split_whitespace().next().unwrap_or("");
                 if !bin.is_empty() && !on_path(bin) {
@@ -180,7 +187,7 @@ pub async fn run() -> Result<()> {
                 }
                 break format!("acp:{spec}");
             }
-            _ => println!("  pick 1-4"),
+            _ => println!("  pick 1-5"),
         }
     };
     println!("   provider: {provider}\n");

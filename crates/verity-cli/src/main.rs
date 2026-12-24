@@ -844,8 +844,7 @@ async fn run() -> Result<()> {
             let store = Store::open(&Config::db_path()?)?;
             let b = match &bot {
                 Some(name) => find_bot(&store, name)?,
-                None => store
-                    .primary_bot()?
+                None => verity_core::deathwatch::report_bot(&store)?
                     .context("no bots registered — `verity bot new`")?,
             };
             let (tg, _) = authorized_tg().await?;

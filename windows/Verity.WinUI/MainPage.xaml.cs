@@ -477,6 +477,9 @@ public sealed partial class MainPage : Page
             case "echo":
                 provider = "echo";
                 break;
+            case "agentastic":
+                provider = "acp:agentastic acp";
+                break;
             case "devin":
                 provider = "acp:devin acp";
                 break;

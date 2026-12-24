@@ -345,6 +345,7 @@
                             Text="The harness is what powers your bots' brains. Missing ones can be installed right here."
                             TextWrapping="Wrap" />
                         <ComboBox x:Name="ProviderBox" HorizontalAlignment="Stretch" SelectionChanged="ProviderBox_SelectionChanged">
+                            <ComboBoxItem Content="agentastic — Agentastic Code Free High over ACP" Tag="agentastic" />
                             <ComboBoxItem Content="devin — Devin over ACP" Tag="devin" />
                             <ComboBoxItem Content="pi — pi agent CLI" Tag="pi" />
                             <ComboBoxItem Content="echo — test harness, no agent" Tag="echo" />

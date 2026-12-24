@@ -294,7 +294,7 @@ impl Bridge {
                         };
                         let prompt = format!(
                             "[Reminder due (#{}): {}]
-Text the owner naturally about this reminder (or run any requested task, delegating real work to SWE-2.1-high subagents).",
+Text the owner naturally about this reminder (or run any requested task, delegating real work to the work-model subagents).",
                             reminder.id, reminder.text
                         );
                         let env2 = env.clone();
@@ -523,13 +523,7 @@ async fn run_bot(bot: &Bot, env: &Env, beat: &std::sync::atomic::AtomicU64) -> R
                             let _ = api.set_reaction(chat_id, message_id, "⚠️").await;
                         }
                         let detail: String = e.to_string().chars().take(300).collect();
-                        let _ = api
-                            .send_message(
-                                chat_id,
-                                &format!("uh — broke on my side: {detail}"),
-                                Some(message_id),
-                            )
-                            .await;
+                        report_turn_failure(&env, &bot, &api, chat_id, message_id, &detail).await;
                     }
                 }
                 coord.finish_turn();
@@ -878,14 +872,48 @@ async fn handle_message(
                 .await;
         }
         let detail: String = e.to_string().chars().take(300).collect();
-        let _ = api
-            .send_message(
-                pending.chat_id,
-                &format!("uh — broke on my side: {detail}"),
-                Some(pending.message_id),
-            )
-            .await;
+        report_turn_failure(
+            &env,
+            &bot,
+            &api,
+            pending.chat_id,
+            pending.message_id,
+            &detail,
+        )
+        .await;
     }
+}
+
+/// Send a turn-failure notice through Healthity (the owner's health
+/// reporter) when one is registered, keeping the main chat clean. Falls
+/// back to the bot's own DM when Healthity is missing or can't reach the
+/// owner yet.
+async fn report_turn_failure(
+    env: &Env,
+    bot: &Bot,
+    api: &BotApi,
+    chat_id: i64,
+    message_id: i64,
+    detail: &str,
+) {
+    let text = format!("uh — broke on my side: {detail}");
+    let healthity = db_call(&env.db, |s| {
+        Ok(s.list_bots()?
+            .into_iter()
+            .find(|b| b.name.eq_ignore_ascii_case("healthity")))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let (Some(owner), Some(hb)) = (env.owner_id, healthity) {
+        if !hb.name.eq_ignore_ascii_case(&bot.name) {
+            let hb_api = BotApi::new(&hb.token);
+            if hb_api.send_message(owner, &text, None).await.is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = api.send_message(chat_id, &text, Some(message_id)).await;
 }
 
 /// Pending-turn records left by a dead run. One key per message —
@@ -1731,7 +1759,7 @@ fn fast_lane_model(text: &str) -> Option<String> {
 /// `VERITY_FAST_MODEL` names the fast-lane model and overrides everything;
 /// `off`/`none`/empty disables the lane (every turn uses the configured
 /// model). Otherwise the `chat_model` setting wins, defaulting to
-/// `swe-2-flash-medium` — free and quick to first token.
+/// `agentastic:code-free-low` — free and quick to first token.
 fn fast_model() -> Option<String> {
     match std::env::var("VERITY_FAST_MODEL") {
         Ok(v) => {
@@ -2165,7 +2193,8 @@ async fn do_turn(
     // 4. Helpers: same harness, subtask prompt, results folded back as
     //    collapsible blocks in completion order. Helper output is raw —
     //    no marker recursion. Real work always uses the configured work model
-    //    (SWE-2.1-high by default) even when the parent was fast-lane chat.
+    //    (Agentastic Code Free High by default) even when the parent was
+    //    fast-lane chat.
     let mut helpers = tokio::task::JoinSet::new();
     for (label, task) in markers.spawn.iter().take(MAX_HELPERS) {
         let hctx = TurnContext {

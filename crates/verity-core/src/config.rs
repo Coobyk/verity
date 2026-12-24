@@ -50,8 +50,8 @@ pub struct Config {
     pub voice_model: Option<String>,
 }
 
-pub const DEFAULT_WORK_MODEL: &str = "swe-2-1-high";
-pub const DEFAULT_CHAT_MODEL: &str = "swe-2-flash-medium";
+pub const DEFAULT_WORK_MODEL: &str = "agentastic:code-free-high";
+pub const DEFAULT_CHAT_MODEL: &str = "agentastic:code-free-low";
 pub const DEFAULT_STREAM_REPLIES: &str = "off";
 
 /// One user-editable settings key, shared by the CLI menu, the Telegram
