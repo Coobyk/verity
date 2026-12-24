@@ -349,13 +349,11 @@ fn spawn_death_watch() {
                 return;
             }
         };
-        let owner = match deathwatch::resolve_owner_id(&cfg).await {
-            Ok(owner) => owner,
-            Err(e) => {
-                warn!(error = %e, "death-watch disabled: cannot resolve owner");
-                return;
-            }
-        };
+        // Never open the user MTProto session here: the serve child owns
+        // tg.session while it runs, and concurrent sqlite access races.
+        // Without an explicit owner id, watch() resolves it lazily only when
+        // a death report actually needs to be sent.
+        let owner = deathwatch::explicit_owner_id(&cfg);
         let store = match Config::db_path().and_then(|path| Store::open(&path)) {
             Ok(store) => store,
             Err(e) => {

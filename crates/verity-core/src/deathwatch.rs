@@ -89,7 +89,7 @@ pub fn report_bot(store: &Store) -> Result<Option<Bot>> {
 /// a document through `api`. A failed send is retried on the next pass.
 /// Bare watchdog reports get a best-effort AI investigation appended before
 /// their first send; `VERITY_DEATHWATCH_NO_AI` disables that enrichment.
-pub async fn watch(api: &BotApi, owner: i64) -> Result<()> {
+pub async fn watch(api: &BotApi, owner: Option<i64>) -> Result<()> {
     let deaths = Config::home()?.join("deaths");
     let state = sent_ledger_path();
     std::fs::create_dir_all(state_dir())?;
@@ -105,6 +105,10 @@ pub async fn watch(api: &BotApi, owner: i64) -> Result<()> {
                 .collect::<Vec<_>>()
         })
         .collect();
+    // Resolve the owner lazily only when there is actually a report to
+    // send. Opening the MTProto session at supervisor startup races with
+    // the serve child and can poison its SQLite session storage.
+    let mut owner = owner;
     loop {
         let mut names: Vec<PathBuf> = std::fs::read_dir(&deaths)
             .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
@@ -117,12 +121,26 @@ pub async fn watch(api: &BotApi, owner: i64) -> Result<()> {
             if !name.ends_with(".md") || sent.contains(name) {
                 continue;
             }
+            if owner.is_none() {
+                let resolved = match Config::load() {
+                    Ok(cfg) => resolve_owner_id(&cfg).await,
+                    Err(e) => Err(e),
+                };
+                match resolved {
+                    Ok(id) => owner = Some(id),
+                    Err(e) => {
+                        warn!(error = %e, "death-watch: cannot resolve owner");
+                        break;
+                    }
+                }
+            }
+            let Some(owner_id) = owner else { continue };
             maybe_enrich_report(&path).await;
             let body = std::fs::read_to_string(&path).unwrap_or_default();
-            if send_report_markdown(api, owner, &body).await.is_ok() {
+            if send_report_markdown(api, owner_id, &body).await.is_ok() {
                 sent.insert(name.to_string());
                 mark_sent(name);
-                let _ = api.send_document(owner, &path, None).await;
+                let _ = api.send_document(owner_id, &path, None).await;
             }
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -417,7 +435,7 @@ async fn send_crash_report_with(api: &BotApi, owner: i64, path: &Path) -> Result
     Ok(())
 }
 
-fn explicit_owner_id(cfg: &Config) -> Option<i64> {
+pub(crate) fn explicit_owner_id(cfg: &Config) -> Option<i64> {
     cfg.owner_id.or_else(|| {
         std::env::var("VERITY_OWNER_ID")
             .ok()

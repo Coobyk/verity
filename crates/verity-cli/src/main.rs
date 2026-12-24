@@ -849,7 +849,7 @@ async fn run() -> Result<()> {
             };
             let (tg, _) = authorized_tg().await?;
             let owner = tg.self_id().await?;
-            verity_core::deathwatch::watch(&BotApi::new(&b.token), owner).await?;
+            verity_core::deathwatch::watch(&BotApi::new(&b.token), Some(owner)).await?;
         }
 
         Cmd::Serve { echo, no_context } => {
