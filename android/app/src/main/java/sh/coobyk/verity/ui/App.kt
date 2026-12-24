@@ -1,10 +1,7 @@
 package sh.coobyk.verity.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.core.ExperimentalTransitionApi
-import androidx.compose.animation.core.SeekableTransitionState
-import androidx.compose.animation.core.rememberTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -31,42 +28,51 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import sh.coobyk.verity.data.AuthState
 import sh.coobyk.verity.data.Conversation
-import sh.coobyk.verity.data.TdRepository
 
-/**
- * Nav state. Chat carries its Conversation so the screen keeps rendering
- * valid data while it animates out — a nullable `conv` lookup would NPE
- * mid-transition.
- */
-private sealed interface Screen {
+private sealed interface Destination {
     val depth: Int
 
-    data object Login : Screen { override val depth = 0 }
-    data object List : Screen { override val depth = 1 }
-    data object Settings : Screen { override val depth = 2 }
-    data class Chat(val conv: Conversation) : Screen { override val depth = 2 }
+    data object Credentials : Destination {
+        override val depth = 0
+    }
+
+    data object Login : Destination {
+        override val depth = 0
+    }
+
+    data object List : Destination {
+        override val depth = 1
+    }
+
+    data object Settings : Destination {
+        override val depth = 2
+    }
+
+    data class Chat(val conversation: Conversation) : Destination {
+        override val depth = 2
+    }
 }
 
-@OptIn(ExperimentalTransitionApi::class)
 @Composable
 fun VerityApp(vm: AppViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
-    val conv by vm.conversation.collectAsStateWithLifecycle()
+    val auth by vm.auth.collectAsStateWithLifecycle()
+    val conversation by vm.conversation.collectAsStateWithLifecycle()
     val settingsOpen by vm.showSettings.collectAsStateWithLifecycle()
-    val auth by vm.authState.collectAsStateWithLifecycle()
+    val needsCredentials by vm.needsCredentials.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
-    // Refresh chat lists when the app is resumed.
     LifecycleResumeEffect(Unit) {
-        vm.setForeground(true)
-        onPauseOrDispose { vm.setForeground(false) }
+        vm.onResume()
+        onPauseOrDispose { }
     }
 
     LaunchedEffect(ui.status) {
-        val msg = ui.status
-        if (msg != null) {
-            snackbar.showSnackbar(msg)
+        val message = ui.status
+        if (message != null) {
+            snackbar.showSnackbar(message)
             vm.clearStatus()
         }
     }
@@ -78,45 +84,37 @@ fun VerityApp(vm: AppViewModel) {
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        val c = conv
-        val target: Screen = when {
-            auth !is TdRepository.AuthState.Ready -> Screen.Login
-            settingsOpen -> Screen.Settings
-            c != null -> Screen.Chat(c)
-            else -> Screen.List
-        }
-        val transitionState = remember { SeekableTransitionState(target) }
-        val transition = rememberTransition(transitionState, label = "nav")
-
-        // Predictive back: while a gesture drags, seek the transition
-        // toward the list; on release the screens commit (vm.back()) or
-        // cancel (progress back to -1) and we animate to the real target.
-        val back by vm.backProgress.collectAsStateWithLifecycle()
-        LaunchedEffect(target, back) {
-            if (back >= 0f) transitionState.seekTo(back, Screen.List)
-            else transitionState.animateTo(target)
+        val destination: Destination = when {
+            needsCredentials -> Destination.Credentials
+            auth !is AuthState.Ready -> Destination.Login
+            settingsOpen -> Destination.Settings
+            conversation != null -> Destination.Chat(conversation!!)
+            else -> Destination.List
         }
 
-        transition.AnimatedContent(
+        AnimatedContent(
+            targetState = destination,
             transitionSpec = {
-                val forward = targetState.depth > initialState.depth
-                val inSpec =
-                    slideInHorizontally { if (forward) it / 4 else -it / 4 } +
-                        fadeIn()
-                val outSpec =
-                    slideOutHorizontally { if (forward) -it / 4 else it / 4 } +
-                        fadeOut()
-                inSpec togetherWith outSpec using
-                    SizeTransform(clip = false)
+                val forward = targetState.depth >= initialState.depth
+                val enter = slideInHorizontally(tween(200)) { full ->
+                    if (forward) full / 6 else -full / 6
+                } + fadeIn(tween(200))
+                val exit = slideOutHorizontally(tween(180)) { full ->
+                    if (forward) -full / 6 else full / 6
+                } + fadeOut(tween(160))
+                enter togetherWith exit
             },
-        ) { screen ->
-            when (screen) {
-                is Screen.Login -> LoginScreen(vm)
-                is Screen.Settings -> SettingsScreen(vm)
-                is Screen.Chat -> ChatScreen(vm, screen.conv)
-                is Screen.List -> ListScreen(vm)
+            label = "navigation",
+        ) { target ->
+            when (target) {
+                is Destination.Credentials -> CredentialsScreen(vm)
+                is Destination.Login -> LoginScreen(vm)
+                is Destination.List -> ListScreen(vm)
+                is Destination.Settings -> SettingsScreen(vm)
+                is Destination.Chat -> ChatScreen(vm, target.conversation)
             }
         }
+
         SnackbarHost(
             hostState = snackbar,
             modifier = Modifier

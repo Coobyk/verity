@@ -7,125 +7,149 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import org.drinkless.tdlib.TdApi
+import sh.coobyk.verity.BuildConfig
+import sh.coobyk.verity.data.Account
+import sh.coobyk.verity.data.AuthState
 import sh.coobyk.verity.data.ChatMessage
 import sh.coobyk.verity.data.Conversation
 import sh.coobyk.verity.data.DirectChat
-import sh.coobyk.verity.data.MsgBlock
-import sh.coobyk.verity.data.PendingMessage
+import sh.coobyk.verity.data.PendingReply
 import sh.coobyk.verity.data.Reaction
-import sh.coobyk.verity.data.TdRepository
-import sh.coobyk.verity.data.Topic
+import sh.coobyk.verity.data.TdClient
 
 /**
- * Thin adapter between [TdRepository] and the screens. No polling — TDLib
- * pushes updates (`UpdateNewMessage`, `UpdateNewChat`, …) into the repo's
- * StateFlows, which we simply mirror into the UI state.
+ * Bridges [TdClient]'s flows to the Compose screens and owns navigation
+ * state. The client is created lazily once Telegram API credentials exist.
  */
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     data class UiState(
-        val me: Long? = null,
-        val meName: String? = null,
-        val meHandle: String? = null,
-        val topics: List<Topic> = emptyList(),
-        val dms: List<DirectChat> = emptyList(),
+        val account: Account? = null,
+        val chats: List<DirectChat> = emptyList(),
         val connected: Boolean = false,
-        val loading: Boolean = false,
-        /** One-shot message consumed by the snackbar; null when idle. */
-        val status: String? = null,
-        /** userId -> local path of downloaded profile photo. */
+        val loadingChats: Boolean = false,
         val avatars: Map<Long, String> = emptyMap(),
+        val status: String? = null,
     )
 
-    private val repo = TdRepository(app)
-
     val ui = MutableStateFlow(UiState())
+
+    val auth = MutableStateFlow<AuthState>(AuthState.Initializing)
+    val authError = MutableStateFlow<String?>(null)
+    val authBusy = MutableStateFlow(false)
+
+    /** True until an API ID/hash is available (built in or entered in the app). */
+    val needsCredentials = MutableStateFlow(false)
+    val credentialsError = MutableStateFlow<String?>(null)
+
     val conversation = MutableStateFlow<Conversation?>(null)
     val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
-    val pending = MutableStateFlow<PendingMessage?>(null)
+    val pending = MutableStateFlow<PendingReply?>(null)
     val typing = MutableStateFlow(false)
     val showSettings = MutableStateFlow(false)
-    val sending = MutableStateFlow(false)
 
-    /**
-     * Predictive-back progress, 0f..1f while a back gesture drags toward
-     * the main list; -1f when idle/cancelled. Set by PredictiveBackHandler
-     * in Chat/Settings screens, consumed by App.kt's nav transition.
-     */
-    val backProgress = MutableStateFlow(-1f)
-
-    /**
-     * Pinned conversation keys ("dm:123" / "topic:456") — surfaced by
-     * long-pressing a row on the main list. Persisted in SharedPreferences.
-     */
-    private val prefs = app.getSharedPreferences("verity", Context.MODE_PRIVATE)
+    private val prefs =
+        app.getSharedPreferences("verity", Context.MODE_PRIVATE)
     val pinned =
         MutableStateFlow(prefs.getStringSet("pinned", emptySet()).orEmpty())
 
-    fun togglePin(key: String) {
-        pinned.update { cur ->
-            (if (key in cur) cur - key else cur + key).also {
-                prefs.edit().putStringSet("pinned", it).apply()
-            }
+    private var client: TdClient? = null
+
+    init {
+        val credentials = loadCredentials()
+        if (credentials == null) {
+            needsCredentials.value = true
+        } else {
+            startClient(credentials)
         }
     }
 
-    // Auth flows, consumed by LoginScreen / App.kt's screen gate.
-    val authState = repo.authState
-    val authError = repo.authError
-    val authBusy = repo.authBusy
-    val codeInfo = repo.codeInfo
-    val otherDeviceLink = repo.otherDeviceLink
+    private fun loadCredentials(): Pair<Int, String>? {
+        val id = BuildConfig.TDLIB_API_ID.takeIf { it > 0 }
+            ?: prefs.getInt("api_id", 0).takeIf { it > 0 }
+        val hash = BuildConfig.TDLIB_API_HASH.takeIf { it.isNotBlank() }
+            ?: prefs.getString("api_hash", null)?.takeIf { it.isNotBlank() }
+        return if (id != null && hash != null) id to hash else null
+    }
 
-    private var optimisticId = 0L
+    fun saveCredentials(apiIdText: String, apiHashText: String) {
+        val id = apiIdText.trim().toIntOrNull()
+        val hash = apiHashText.trim()
+        when {
+            id == null || id <= 0 -> {
+                credentialsError.value = "API ID must be a positive number."
+                return
+            }
+            !hash.matches(Regex("[0-9a-fA-F]{32}")) -> {
+                credentialsError.value = "API hash should be 32 hexadecimal characters."
+                return
+            }
+        }
+        prefs.edit().putInt("api_id", id).putString("api_hash", hash).apply()
+        credentialsError.value = null
+        needsCredentials.value = false
+        startClient(id to hash)
+    }
 
-    init {
-        viewModelScope.launch { repo.me.collect { v -> ui.update { it.copy(me = v) } } }
+    private fun startClient(credentials: Pair<Int, String>) {
+        val created = TdClient(getApplication(), credentials.first, credentials.second)
+        client = created
+
+        viewModelScope.launch { created.auth.collect { auth.value = it } }
+        viewModelScope.launch { created.authError.collect { authError.value = it } }
+        viewModelScope.launch { created.authBusy.collect { authBusy.value = it } }
         viewModelScope.launch {
-            repo.meName.collect { v -> ui.update { it.copy(meName = v) } }
+            created.account.collect { value -> ui.update { it.copy(account = value) } }
         }
         viewModelScope.launch {
-            repo.meHandle.collect { v -> ui.update { it.copy(meHandle = v) } }
-        }
-        viewModelScope.launch { repo.topics.collect { v -> ui.update { it.copy(topics = v) } } }
-        viewModelScope.launch { repo.dms.collect { v -> ui.update { it.copy(dms = v) } } }
-        viewModelScope.launch {
-            repo.connected.collect { v -> ui.update { it.copy(connected = v) } }
+            created.chats.collect { value -> ui.update { it.copy(chats = value) } }
         }
         viewModelScope.launch {
-            repo.loading.collect { v -> ui.update { it.copy(loading = v) } }
+            created.connected.collect { value -> ui.update { it.copy(connected = value) } }
         }
         viewModelScope.launch {
-            repo.avatars.collect { v -> ui.update { it.copy(avatars = v) } }
+            created.loadingChats.collect { value ->
+                ui.update { it.copy(loadingChats = value) }
+            }
         }
         viewModelScope.launch {
-            repo.status.collect { v ->
-                if (v != null) {
-                    ui.update { it.copy(status = v) }
-                    repo.clearStatus()
+            created.avatars.collect { value -> ui.update { it.copy(avatars = value) } }
+        }
+        viewModelScope.launch {
+            created.status.collect { value ->
+                if (value != null) {
+                    ui.update { it.copy(status = value) }
+                    created.clearStatus()
                 }
             }
         }
-        // Repo already scopes `messages` to the open conversation.
-        viewModelScope.launch { repo.messages.collect { v -> messages.value = v } }
-        viewModelScope.launch { repo.pending.collect { v -> pending.value = v } }
-        viewModelScope.launch { repo.typing.collect { v -> typing.value = v } }
+        viewModelScope.launch { created.messages.collect { messages.value = it } }
+        viewModelScope.launch { created.pending.collect { pending.value = it } }
+        viewModelScope.launch { created.typing.collect { typing.value = it } }
     }
 
-    /** Called via LifecycleResumeEffect; refreshes lists on resume. */
-    fun setForeground(fg: Boolean) {
-        if (fg) repo.refreshChats(showSpinner = false)
+    fun togglePin(key: String) {
+        pinned.update { current ->
+            (if (key in current) current - key else current + key).also { updated ->
+                prefs.edit().putStringSet("pinned", updated).apply()
+            }
+        }
     }
 
-    fun open(conv: Conversation) {
-        conversation.value = conv
-        repo.openChat(conv)
+    fun open(chat: DirectChat) {
+        conversation.value = Conversation(
+            chatId = chat.chatId,
+            userId = chat.userId,
+            title = chat.name,
+            subtitle = if (chat.username.isBlank()) "" else "@${chat.username}",
+            available = chat.available,
+        )
+        client?.openChat(chat.chatId)
     }
 
     fun back() {
         conversation.value = null
-        repo.closeChat()
+        client?.closeChat()
     }
 
     fun openSettings() {
@@ -136,58 +160,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         showSettings.value = false
     }
 
+    fun onResume() {
+        client?.refreshChats(showSpinner = false)
+    }
+
+    fun refresh() {
+        client?.refreshChats(showSpinner = true)
+    }
+
     fun clearStatus() {
         ui.update { it.copy(status = null) }
     }
 
-    fun refresh() {
-        repo.refreshChats()
-    }
+    /* ---- Auth -------------------------------------------------------------- */
 
-    // -- Login ---------------------------------------------------------------
-
-    fun sendPhone(phone: String) = repo.sendPhone(phone)
-    fun sendCode(code: String) = repo.sendCode(code)
-    fun resendCode() = repo.resendCode()
-    fun sendPassword(password: String) = repo.sendPassword(password)
+    fun submitPhone(phone: String) = client?.submitPhone(phone)
+    fun submitCode(code: String) = client?.submitCode(code)
+    fun resendCode() = client?.resendCode()
+    fun submitPassword(password: String) = client?.submitPassword(password)
 
     fun logout() {
-        repo.logout()
+        client?.logout()
         showSettings.value = false
         conversation.value = null
+        messages.value = emptyList()
+        pending.value = null
     }
 
-    // -- Messaging -------------------------------------------------------------
+    /* ---- Messaging --------------------------------------------------------- */
 
     fun send(text: String) {
         if (conversation.value == null) return
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-
-        val optimistic = ChatMessage(
-            id = --optimisticId,
-            date = System.currentTimeMillis() / 1000,
-            sender = "You",
-            senderId = ui.value.me,
-            blocks = listOf(MsgBlock.Text(TdApi.FormattedText(trimmed, null))),
-        )
-
-        viewModelScope.launch {
-            sending.value = true
-            try {
-                repo.send(trimmed, optimistic)
-            } finally {
-                sending.value = false
-            }
-        }
+        client?.send(text)
     }
 
-    fun toggleReaction(msgId: Long, r: Reaction) {
+    fun toggleReaction(messageId: Long, reaction: Reaction) {
         if (conversation.value == null) return
-        repo.toggleReaction(msgId, r)
+        client?.toggleReaction(messageId, reaction)
     }
 
     fun stopPending() {
-        repo.stopPending()
+        client?.stopPending()
     }
 }

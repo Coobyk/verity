@@ -5,7 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-// Grok/X-style palette.
+// Grok/X-style dark palette.
 val VerityBlack = Color(0xFF000000)
 val Hairline = Color(0xFF2F3336)
 val DimText = Color(0xFF71767B)

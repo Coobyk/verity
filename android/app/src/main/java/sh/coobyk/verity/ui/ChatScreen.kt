@@ -1,18 +1,16 @@
 package sh.coobyk.verity.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.util.LruCache
-import androidx.activity.compose.PredictiveBackHandler
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,14 +33,13 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.ui.text.Placeholder
-import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -64,32 +61,32 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.withStyle
-import org.drinkless.tdlib.TdApi
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.drinkless.tdlib.TdApi
+import sh.coobyk.verity.data.Block
 import sh.coobyk.verity.data.ChatMessage
 import sh.coobyk.verity.data.Conversation
-import sh.coobyk.verity.data.ConversationKind
-import sh.coobyk.verity.data.MsgBlock
 import sh.coobyk.verity.data.Reaction
-import sh.coobyk.verity.math.TypstBridge
+import sh.coobyk.verity.math.MathRender
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -102,24 +99,17 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
     val msgs by vm.messages.collectAsStateWithLifecycle()
     val pending by vm.pending.collectAsStateWithLifecycle()
     val typing by vm.typing.collectAsStateWithLifecycle()
-    val sending by vm.sending.collectAsStateWithLifecycle()
-    val me = ui.me
+    val me = ui.account?.id
 
-    // Streams gesture progress so App.kt can seek the nav transition;
-    // completes → vm.back(), cancels → progress resets to -1f.
-    PredictiveBackHandler { progress ->
-        try {
-            progress.collect { vm.backProgress.value = it.progress }
-            vm.back()
-        } finally {
-            vm.backProgress.value = -1f
-        }
-    }
+    BackHandler { vm.back() }
 
-    // Centered max-width column like the desktop client.
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 680.dp).fillMaxSize().imePadding()) {
-            // Header
+        Column(
+            Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxSize()
+                .imePadding(),
+        ) {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -133,7 +123,7 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
                         tint = MainText,
                     )
                 }
-                UserAvatar(ui.avatars[conv.id], conv.title, 36.dp)
+                UserAvatar(ui.avatars[conv.userId], conv.title, 36.dp)
                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                     Text(
                         conv.title,
@@ -146,9 +136,10 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
                     Text(
                         when {
                             typing -> "typing…"
-                            conv.kind == ConversationKind.DM && !conv.available -> "Unavailable"
+                            !conv.available -> "Unavailable"
                             conv.subtitle.isNotBlank() -> conv.subtitle
-                            else -> if (ui.connected) "Online" else "Offline"
+                            ui.connected -> "Online"
+                            else -> "Offline"
                         },
                         color = if (typing) MainText else DimText,
                         fontSize = 13.sp,
@@ -159,14 +150,13 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
             }
             HorizontalDivider(color = Hairline, thickness = 0.5.dp)
 
-            // Messages
             val listState = rememberLazyListState()
             val pendingItem = pending
             val total = msgs.size + if (pendingItem != null) 1 else 0
-            var prevSize by remember { mutableIntStateOf(0) }
+            var previousTotal by remember { mutableIntStateOf(0) }
             LaunchedEffect(total) {
-                val wasEmpty = prevSize == 0
-                prevSize = total
+                val wasEmpty = previousTotal == 0
+                previousTotal = total
                 if (total == 0) return@LaunchedEffect
                 val firstVisible =
                     listState.layoutInfo.visibleItemsInfo.firstOrNull()?.index ?: 0
@@ -175,20 +165,17 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
                     firstVisible <= 2 -> listState.animateScrollToItem(0)
                 }
             }
-            // Baseline = newest id once history loads; only messages
-            // newer than that (live arrivals, optimistic sends) get the
-            // entrance animation — rows scrolled into view from history
-            // render instantly, keeping scrolling cheap.
-            var baseId by remember(conv.id) { mutableLongStateOf(Long.MIN_VALUE) }
-            LaunchedEffect(conv.id, msgs.isNotEmpty()) {
+
+            var baseId by remember(conv.chatId) { mutableLongStateOf(Long.MIN_VALUE) }
+            LaunchedEffect(conv.chatId, msgs.isNotEmpty()) {
                 if (baseId == Long.MIN_VALUE && msgs.isNotEmpty()) {
                     baseId = msgs.last().id
                 }
             }
-            val played = remember(conv.id) { HashSet<Long>() }
-            // reverseLayout anchors index 0 (newest) to the viewport bottom —
-            // when the IME shrinks the viewport the tail stays glued above
-            // the composer instead of sliding under it.
+            val played = remember(conv.chatId) { HashSet<Long>() }
+
+            // reverseLayout anchors index 0 (newest) to the bottom so the tail
+            // stays above the keyboard when the IME shrinks the viewport.
             LazyColumn(
                 state = listState,
                 reverseLayout = true,
@@ -197,45 +184,45 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
             ) {
                 items(
                     count = total,
-                    key = { i ->
-                        if (pendingItem != null && i == 0) {
+                    key = { index ->
+                        if (pendingItem != null && index == 0) {
                             "pending"
                         } else {
                             val offset = if (pendingItem != null) 1 else 0
-                            msgs[msgs.size - 1 - (i - offset)].id
+                            msgs[msgs.size - 1 - (index - offset)].id
                         }
                     },
-                    contentType = { i ->
-                        if (pendingItem != null && i == 0) "pending" else "msg"
+                    contentType = { index ->
+                        if (pendingItem != null && index == 0) "pending" else "message"
                     },
-                ) { i ->
-                    if (pendingItem != null && i == 0) {
+                ) { index ->
+                    if (pendingItem != null && index == 0) {
                         PendingRow(
                             title = conv.title,
-                            avatarPath = ui.avatars[conv.id],
+                            avatarPath = ui.avatars[conv.userId],
                             blocks = pendingItem.blocks,
                             canStop = pendingItem.canStop,
                             onStop = { vm.stopPending() },
                         )
                     } else {
                         val offset = if (pendingItem != null) 1 else 0
-                        val mIndex = msgs.size - 1 - (i - offset)
-                        val m = msgs[mIndex]
-                        val older = if (mIndex > 0) msgs[mIndex - 1] else null
-                        val showDay = older == null || !sameDay(older.date, m.date)
-                        val enter = m.id > baseId && played.add(m.id)
+                        val messageIndex = msgs.size - 1 - (index - offset)
+                        val message = msgs[messageIndex]
+                        val older = if (messageIndex > 0) msgs[messageIndex - 1] else null
+                        val showDay = older == null || !sameDay(older.date, message.date)
+                        val animateIn = message.id > baseId && played.add(message.id)
                         val row: @Composable () -> Unit = {
                             Column {
-                                if (showDay) DayDivider(m.date)
+                                if (showDay) DayDivider(message.date)
                                 MessageRow(
-                                    m,
-                                    mine = me != null && m.senderId == me,
-                                    avatarPath = m.senderId?.let { ui.avatars[it] },
-                                    onReaction = { vm.toggleReaction(m.id, it) },
+                                    message = message,
+                                    mine = me != null && message.senderId == me,
+                                    avatarPath = message.senderId?.let { ui.avatars[it] },
+                                    onReaction = { vm.toggleReaction(message.id, it) },
                                 )
                             }
                         }
-                        if (enter) {
+                        if (animateIn) {
                             val appear = remember {
                                 MutableTransitionState(false).apply { targetState = true }
                             }
@@ -245,20 +232,14 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
                                     fadeInSpec = null,
                                     fadeOutSpec = null,
                                 ),
-                                enter =
-                                    fadeIn(tween(220)) +
-                                        slideInVertically(tween(220)) { it / 4 },
+                                enter = fadeIn(tween(220)) +
+                                    slideInVertically(tween(220)) { it / 4 },
                                 exit = fadeOut(),
                             ) {
                                 row()
                             }
                         } else {
-                            Box(
-                                Modifier.animateItem(
-                                    fadeInSpec = null,
-                                    fadeOutSpec = null,
-                                ),
-                            ) {
+                            Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)) {
                                 row()
                             }
                         }
@@ -267,8 +248,7 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
             }
 
             Composer(
-                enabled = conv.kind == ConversationKind.TOPIC || conv.available,
-                sending = sending,
+                enabled = conv.available,
                 onSend = { vm.send(it) },
             )
         }
@@ -277,7 +257,7 @@ fun ChatScreen(vm: AppViewModel, conv: Conversation) {
 
 @Composable
 private fun MessageRow(
-    m: ChatMessage,
+    message: ChatMessage,
     mine: Boolean,
     avatarPath: String?,
     onReaction: (Reaction) -> Unit,
@@ -291,17 +271,17 @@ private fun MessageRow(
                     .background(BubbleFill)
                     .padding(horizontal = 14.dp, vertical = 9.dp),
             ) {
-                Column { m.blocks.forEach { MessageBlock(it, 20.sp) } }
+                Column { message.blocks.forEach { MessageBlock(it, 20.sp) } }
             }
-            ReactionChips(m.reactions, onReaction)
+            ReactionChips(message.reactions, onReaction)
         }
     } else {
         Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 6.dp)) {
-            UserAvatar(avatarPath, m.sender, 30.dp)
+            UserAvatar(avatarPath, message.sender, 30.dp)
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        m.sender,
+                        message.sender,
                         color = DimText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
@@ -310,12 +290,12 @@ private fun MessageRow(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(formatTime(m.date), color = DimText, fontSize = 12.sp)
+                    Text(formatTime(message.date), color = DimText, fontSize = 12.sp)
                 }
-                m.blocks.forEach {
+                message.blocks.forEach {
                     MessageBlock(it, 21.sp, Modifier.padding(top = 2.dp))
                 }
-                ReactionChips(m.reactions, onReaction)
+                ReactionChips(message.reactions, onReaction)
             }
         }
     }
@@ -325,7 +305,7 @@ private fun MessageRow(
 private fun PendingRow(
     title: String,
     avatarPath: String?,
-    blocks: List<MsgBlock>,
+    blocks: List<Block>,
     canStop: Boolean,
     onStop: () -> Unit,
 ) {
@@ -373,8 +353,8 @@ private fun PendingRow(
 }
 
 @Composable
-private fun DayDivider(epochSec: Long) {
-    val label = dayLabel(epochSec)
+private fun DayDivider(epochSeconds: Long) {
+    val label = dayLabel(epochSeconds)
     if (label.isBlank()) return
     Row(
         Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -392,28 +372,6 @@ private fun DayDivider(epochSec: Long) {
     }
 }
 
-private fun sameDay(a: Long, b: Long): Boolean = try {
-    localDate(a) == localDate(b)
-} catch (_: Exception) {
-    true
-}
-
-private fun localDate(epochSec: Long): LocalDate =
-    Instant.ofEpochSecond(epochSec).atZone(ZoneId.systemDefault()).toLocalDate()
-
-private fun dayLabel(epochSec: Long): String = try {
-    val date = localDate(epochSec)
-    val today = LocalDate.now()
-    when {
-        date == today -> "Today"
-        date == today.minusDays(1) -> "Yesterday"
-        date.year == today.year -> date.format(DateTimeFormatter.ofPattern("MMMM d"))
-        else -> date.format(DateTimeFormatter.ofPattern("MMMM d, yyyy"))
-    }
-} catch (_: Exception) {
-    ""
-}
-
 @Composable
 private fun ReactionChips(
     reactions: List<Reaction>,
@@ -424,26 +382,35 @@ private fun ReactionChips(
         Modifier.padding(top = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        reactions.forEach { r ->
+        reactions.forEach { reaction ->
             val shape = RoundedCornerShape(10.dp)
             Surface(
                 shape = shape,
-                color = if (r.chosen) ChosenChip else ComposerFill,
-                border = BorderStroke(0.5.dp, if (r.chosen) ChosenChip else Hairline),
+                color = if (reaction.chosen) ChosenChip else ComposerFill,
+                border = BorderStroke(
+                    0.5.dp,
+                    if (reaction.chosen) ChosenChip else Hairline,
+                ),
                 modifier = Modifier
                     .clip(shape)
-                    .then(if (r.emojiType) Modifier.clickable { onToggle(r) } else Modifier),
+                    .then(
+                        if (reaction.emojiOnly) {
+                            Modifier.clickable { onToggle(reaction) }
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 Row(
                     Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(r.emoji, fontSize = 12.sp)
-                    if (r.count > 1) {
+                    Text(reaction.emoji, fontSize = 12.sp)
+                    if (reaction.count > 1) {
                         Spacer(Modifier.width(3.dp))
                         Text(
-                            "${r.count}",
-                            color = if (r.chosen) MainText else DimText,
+                            reaction.count.toString(),
+                            color = if (reaction.chosen) MainText else DimText,
                             fontSize = 11.sp,
                         )
                     }
@@ -455,25 +422,25 @@ private fun ReactionChips(
 
 @Composable
 private fun MessageBlock(
-    b: MsgBlock,
+    block: Block,
     lineHeight: TextUnit,
     modifier: Modifier = Modifier,
 ) {
-    when (b) {
-        is MsgBlock.Text -> MessageText(b, lineHeight, modifier)
-        is MsgBlock.Math -> MathView(b.tex, b.display, lineHeight)
+    when (block) {
+        is Block.Text -> MessageText(block, lineHeight, modifier)
+        is Block.Math -> MathView(block.tex, block.display, lineHeight)
     }
 }
 
 @Composable
 private fun MessageText(
-    block: MsgBlock.Text,
+    block: Block.Text,
     lineHeight: TextUnit,
     modifier: Modifier = Modifier,
 ) {
-    if (block.inlineMath.isEmpty()) {
+    if (block.math.isEmpty()) {
         Text(
-            remember(block.ft) { styled(block.ft) },
+            remember(block.formatted) { styled(block.formatted) },
             color = MainText,
             fontSize = 15.sp,
             lineHeight = lineHeight,
@@ -481,23 +448,23 @@ private fun MessageText(
         )
         return
     }
+
     val density = LocalDensity.current
     val bitmaps by produceState<Map<Int, ImageBitmap>>(
-        emptyMap(),
+        initialValue = emptyMap(),
         block,
         density.density,
     ) {
         value = withContext(Dispatchers.Default) {
-            block.inlineMath.mapNotNull { m ->
-                MathBitmaps.render(m.tex, false, density.density)
-                    ?.let { m.offset to it.asImageBitmap() }
+            block.math.mapNotNull { item ->
+                MathRender.bitmap(item.tex, display = false, density = density.density)
+                    ?.let { item.offset to it.asImageBitmap() }
             }.toMap()
         }
     }
-    if (bitmaps.size != block.inlineMath.size) {
-        val fallback = remember(block) { inlineMathFallback(block) }
+    if (bitmaps.size != block.math.size) {
         Text(
-            fallback,
+            remember(block) { mathFallback(block) },
             color = MainText,
             fontSize = 15.sp,
             lineHeight = lineHeight,
@@ -505,22 +472,27 @@ private fun MessageText(
         )
         return
     }
+
     val annotated = remember(block, bitmaps) { styledWithMath(block, bitmaps) }
-    val inline = remember(block, bitmaps, density) {
-        block.inlineMath.associate { m ->
-            val img = bitmaps.getValue(m.offset)
-            val ratio = if (img.height > 0) img.width.toFloat() / img.height else 1f
-            val h = 18.sp
-            mathId(m.offset) to InlineTextContent(
+    val inline = remember(block, bitmaps) {
+        block.math.associate { item ->
+            val image = bitmaps.getValue(item.offset)
+            val ratio = if (image.height > 0) {
+                image.width.toFloat() / image.height
+            } else {
+                1f
+            }
+            val height = 18.sp
+            mathId(item.offset) to InlineTextContent(
                 Placeholder(
-                    width = h * ratio,
-                    height = h,
+                    width = height * ratio,
+                    height = height,
                     placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
                 ),
             ) {
                 Image(
-                    img,
-                    contentDescription = m.tex,
+                    image,
+                    contentDescription = item.tex,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
                 )
@@ -539,37 +511,21 @@ private fun MessageText(
 
 private fun mathId(offset: Int): String = "math_$offset"
 
-private object MathBitmaps {
-    val cache = LruCache<String, Bitmap>(64)
-
-    fun render(tex: String, display: Boolean, density: Float): Bitmap? {
-        val key = "${if (display) "d" else "i"}:$tex"
-        cache.get(key)?.let { return it }
-        return runCatching {
-            TypstBridge.render(tex, display, density)
-                ?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
-        }.getOrNull()?.also { cache.put(key, it) }
-    }
-}
-
 @Composable
 private fun MathView(tex: String, display: Boolean, lineHeight: TextUnit) {
     val density = LocalDensity.current
-    val key = "${if (display) "d" else "i"}:$tex"
-    val bmp by produceState<Bitmap?>(
-        MathBitmaps.cache.get(key),
+    val bitmap by produceState<Bitmap?>(
+        initialValue = null,
         tex,
         display,
         density.density,
     ) {
-        if (value == null) {
-            value = withContext(Dispatchers.Default) {
-                MathBitmaps.render(tex, display, density.density)
-            }
+        value = withContext(Dispatchers.Default) {
+            MathRender.bitmap(tex, display, density.density)
         }
     }
-    val b = bmp
-    if (b == null) {
+    val image = bitmap
+    if (image == null) {
         Text(
             buildAnnotatedString {
                 withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) {
@@ -580,21 +536,21 @@ private fun MathView(tex: String, display: Boolean, lineHeight: TextUnit) {
             fontSize = 13.5.sp,
         )
     } else {
-        val img = remember(b) { b.asImageBitmap() }
+        val rendered = remember(image) { image.asImageBitmap() }
         if (display) {
             Box(
                 Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    img,
+                    rendered,
                     contentDescription = tex,
                     modifier = Modifier.widthIn(max = 560.dp),
                 )
             }
         } else {
             Image(
-                img,
+                rendered,
                 contentDescription = tex,
                 modifier = Modifier.height(with(density) { (lineHeight * 1.4f).toDp() }),
             )
@@ -605,13 +561,12 @@ private fun MathView(tex: String, display: Boolean, lineHeight: TextUnit) {
 @Composable
 private fun Composer(
     enabled: Boolean,
-    sending: Boolean,
     onSend: (String) -> Unit,
 ) {
     var text by remember { mutableStateOf("") }
 
     fun submit() {
-        if (enabled && !sending && text.isNotBlank()) {
+        if (enabled && text.isNotBlank()) {
             onSend(text)
             text = ""
         }
@@ -660,7 +615,7 @@ private fun Composer(
             )
             IconButton(
                 onClick = { submit() },
-                enabled = enabled && text.isNotBlank() && !sending,
+                enabled = enabled && text.isNotBlank(),
             ) {
                 Icon(
                     Icons.AutoMirrored.Filled.Send,
@@ -672,67 +627,86 @@ private fun Composer(
     }
 }
 
-private fun formatTime(epochSec: Long): String = try {
-    Instant.ofEpochSecond(epochSec)
+private fun sameDay(a: Long, b: Long): Boolean = try {
+    localDate(a) == localDate(b)
+} catch (_: Exception) {
+    true
+}
+
+private fun localDate(epochSeconds: Long): LocalDate =
+    Instant.ofEpochSecond(epochSeconds).atZone(ZoneId.systemDefault()).toLocalDate()
+
+private fun formatTime(epochSeconds: Long): String = try {
+    Instant.ofEpochSecond(epochSeconds)
         .atZone(ZoneId.systemDefault())
         .format(DateTimeFormatter.ofPattern("HH:mm"))
-} catch (e: Exception) {
+} catch (_: Exception) {
     ""
 }
 
-/** TDLib FormattedText -> AnnotatedString with real span styling. */
-private fun styled(ft: TdApi.FormattedText): AnnotatedString =
+private fun dayLabel(epochSeconds: Long): String = try {
+    val date = localDate(epochSeconds)
+    val today = LocalDate.now()
+    when {
+        date == today -> "Today"
+        date == today.minusDays(1) -> "Yesterday"
+        date.year == today.year -> date.format(DateTimeFormatter.ofPattern("MMMM d"))
+        else -> date.format(DateTimeFormatter.ofPattern("MMMM d, yyyy"))
+    }
+} catch (_: Exception) {
+    ""
+}
+
+private fun styled(formatted: TdApi.FormattedText): AnnotatedString =
     buildAnnotatedString {
-        append(ft.text)
-        applyEntitySpans(ft)
+        append(formatted.text)
+        applyEntitySpans(formatted)
     }
 
-/** Builds text with inline math images in place of placeholder chars. */
 private fun styledWithMath(
-    block: MsgBlock.Text,
+    block: Block.Text,
     bitmaps: Map<Int, ImageBitmap>,
 ): AnnotatedString {
-    val ft = block.ft
-    val text = ft.text
-    val math = block.inlineMath
+    val formatted = block.formatted
+    val text = formatted.text
+    val math = block.math
         .filter { bitmaps.containsKey(it.offset) }
         .sortedBy { it.offset }
     return buildAnnotatedString {
         var cursor = 0
-        for (m in math) {
-            val idx = m.offset.coerceIn(0, text.length)
-            if (idx > cursor) append(text.substring(cursor, idx))
-            appendInlineContent(mathId(m.offset), m.tex)
-            cursor = (idx + 1).coerceAtMost(text.length)
+        for (item in math) {
+            val at = item.offset.coerceIn(0, text.length)
+            if (at > cursor) append(text.substring(cursor, at))
+            appendInlineContent(mathId(item.offset), item.tex)
+            cursor = (at + 1).coerceAtMost(text.length)
         }
         if (cursor < text.length) append(text.substring(cursor))
-        applyEntitySpans(ft)
+        applyEntitySpans(formatted)
     }
 }
 
-/** Source-TeX fallback shown while a formula image is being rendered. */
-private fun inlineMathFallback(block: MsgBlock.Text): AnnotatedString {
-    val text = block.ft.text
+private fun mathFallback(block: Block.Text): AnnotatedString {
+    val text = block.formatted.text
     return buildAnnotatedString {
         var cursor = 0
-        for (m in block.inlineMath.sortedBy { it.offset }) {
-            val idx = m.offset.coerceIn(0, text.length)
-            if (idx > cursor) append(text.substring(cursor, idx))
+        for (item in block.math.sortedBy { it.offset }) {
+            val at = item.offset.coerceIn(0, text.length)
+            if (at > cursor) append(text.substring(cursor, at))
             withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) {
-                append(m.tex)
+                append(item.tex)
             }
-            cursor = (idx + 1).coerceAtMost(text.length)
+            cursor = (at + 1).coerceAtMost(text.length)
         }
         if (cursor < text.length) append(text.substring(cursor))
     }
 }
 
-private fun AnnotatedString.Builder.applyEntitySpans(ft: TdApi.FormattedText) {
-    ft.entities?.forEach { e ->
-        val start = e.offset.coerceIn(0, ft.text.length)
-        val end = (e.offset + e.length).coerceIn(start, ft.text.length)
+private fun AnnotatedString.Builder.applyEntitySpans(formatted: TdApi.FormattedText) {
+    formatted.entities?.forEach { entity ->
+        val start = entity.offset.coerceIn(0, formatted.text.length)
+        val end = (entity.offset + entity.length).coerceIn(start, formatted.text.length)
         if (end <= start) return@forEach
-        when (val type = e.type) {
+        when (val type = entity.type) {
             is TdApi.TextEntityTypeBold ->
                 addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
             is TdApi.TextEntityTypeItalic ->
@@ -755,16 +729,13 @@ private fun AnnotatedString.Builder.applyEntitySpans(ft: TdApi.FormattedText) {
             )
             is TdApi.TextEntityTypeSpoiler ->
                 addStyle(
-                    SpanStyle(
-                        color = Color.Transparent,
-                        background = BubbleFill,
-                    ),
+                    SpanStyle(color = Color.Transparent, background = BubbleFill),
                     start,
                     end,
                 )
             is TdApi.TextEntityTypeTextUrl -> addUrlLink(type.url, start, end)
             is TdApi.TextEntityTypeUrl ->
-                addUrlLink(ft.text.substring(start, end), start, end)
+                addUrlLink(formatted.text.substring(start, end), start, end)
             else -> {}
         }
     }
@@ -772,10 +743,7 @@ private fun AnnotatedString.Builder.applyEntitySpans(ft: TdApi.FormattedText) {
 
 private fun AnnotatedString.Builder.addUrlLink(url: String, start: Int, end: Int) {
     if (url.isBlank()) return
-    val style = SpanStyle(
-        color = LinkBlue,
-        textDecoration = TextDecoration.Underline,
-    )
+    val style = SpanStyle(color = LinkBlue, textDecoration = TextDecoration.Underline)
     addStyle(style, start, end)
     addLink(
         LinkAnnotation.Url(url, styles = TextLinkStyles(style = style)),

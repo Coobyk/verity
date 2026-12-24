@@ -44,8 +44,10 @@ tdlib.apiHash=0123456789abcdef0123456789abcdef
 ```
 
 `local.properties` is gitignored. `app/build.gradle.kts` reads it first and
-then falls back to Gradle properties. The Settings screen shows the baked
-API ID so you can verify that the values were picked up.
+then falls back to Gradle properties. If a build has no baked credentials,
+the app shows a first-run setup screen and stores the entered values
+locally. The Settings screen shows the baked API ID so you can verify that
+the values were picked up.
 
 ## Build
 
@@ -86,25 +88,31 @@ boundary.
 
 ## Runtime structure
 
-- `data/TdRepository.kt` owns the single TDLib `Client`, the authorization
-  state machine, chat/user caches, and update subscriptions. The app is
-  update-driven rather than polling.
+- `data/TdClient.kt` owns the single TDLib `Client`, the authorization state
+  machine, chat/user caches, streaming drafts, and update subscriptions. The
+  app is update-driven rather than polling.
+- `data/Models.kt` holds the small UI-facing models (chats, messages, blocks,
+  reactions, pending replies).
+- `data/RichContent.kt` flattens TDLib rich messages (`PageBlock` trees and
+  inline math) into renderable blocks, and builds chat-list previews.
+- `math/MathRender.kt` wraps the native Typst/LaTeX renderer with a bitmap
+  cache.
 - Direct teammate chats are private chats whose peer user is a bot
   (`ChatTypePrivate` + `UserTypeBot`).
-- Forum-topic support still exists in the UI/data layer as compatibility
-  surface, but the Verity backend is now DM-first.
-- DM history uses `GetChatHistory`; forum history uses
-  `GetMessageThreadHistory` when that compatibility surface is used.
+- DM history uses `GetChatHistory`. Opening a chat marks its messages read.
 - `UpdateConnectionState` drives the connectivity indicator.
 - Sends are optimistic: a temporary negative-id row is replaced by the
-  `SendMessage` result, with deduplication if `UpdateNewMessage` arrives
-  first.
+  `SendMessage` result, then reconciled again on
+  `UpdateMessageSendSucceeded` / `UpdateMessageSendFailed`.
+- Bot replies stream through `UpdatePendingMessage` (with optional stop via
+  `StopPendingMessage`) and are cleared when the final message arrives.
+- Reactions toggle optimistically and roll back from `GetMessage` on error.
 - Unknown message content renders as a `[type]` placeholder instead of
   crashing.
 
-`TdRepository.kt` marks TDLib-version-sensitive call sites with
-`// INTEGRATION:` comments (`SetTdlibParameters`, `GetForumTopics`,
-`GetMessageThreadHistory`, `SendMessage`, and username access).
+`TdClient.kt` centralises TDLib-version-sensitive calls such as
+`SetTdlibParameters`, `GetChatHistory`, `SendMessage`, `GetFullRichMessage`,
+and username access.
 
 ## Updating TDLib
 
@@ -115,5 +123,5 @@ Java API and native ABI match:
 2. `org/drinkless/tdlib/TdApi.java`
 3. `jniLibs/<abi>/libtdjni.so` for every supported ABI
 
-Then review the `// INTEGRATION:` call sites. Do not update only the `.so`
-or only `TdApi.java`; they are generated/built as a pair.
+Then review the TDLib call sites in `data/TdClient.kt`. Do not update only
+the `.so` or only `TdApi.java`; they are generated/built as a pair.

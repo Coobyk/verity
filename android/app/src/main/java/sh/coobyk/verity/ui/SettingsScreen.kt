@@ -1,6 +1,6 @@
 package sh.coobyk.verity.ui
 
-import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,30 +26,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import sh.coobyk.verity.BuildConfig
 
-/**
- * Account screen. The app signs into Telegram directly via TDLib, so there's
- * nothing to configure here — the API credentials are baked into BuildConfig
- * from `tdlib.apiId`/`tdlib.apiHash` at build time.
- */
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     var confirmLogout by remember { mutableStateOf(false) }
 
-    PredictiveBackHandler { progress ->
-        try {
-            progress.collect { vm.backProgress.value = it.progress }
-            vm.closeSettings()
-        } finally {
-            vm.backProgress.value = -1f
-        }
-    }
+    BackHandler { vm.closeSettings() }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -77,13 +66,11 @@ fun SettingsScreen(vm: AppViewModel) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
             SectionLabel("ACCOUNT")
             Spacer(Modifier.height(12.dp))
-
-            val accountName = ui.meName
-            InfoRow("Name", accountName ?: "—")
+            InfoRow("Name", ui.account?.name ?: "—")
             Spacer(Modifier.height(8.dp))
             InfoRow(
                 "Username",
-                ui.meHandle?.let { "@$it" } ?: "—",
+                ui.account?.username?.let { "@$it" } ?: "—",
             )
             Spacer(Modifier.height(8.dp))
             InfoRow(
@@ -99,14 +86,13 @@ fun SettingsScreen(vm: AppViewModel) {
             Spacer(Modifier.height(8.dp))
             InfoRow(
                 "API ID",
-                if (BuildConfig.TDLIB_API_ID != 0) {
+                if (BuildConfig.TDLIB_API_ID > 0) {
                     BuildConfig.TDLIB_API_ID.toString()
                 } else {
-                    "not set — add tdlib.apiId to local.properties"
+                    "Configured in app"
                 },
             )
             Spacer(Modifier.height(12.dp))
-
             Text(
                 "Signed in to Telegram directly via TDLib. The session lives " +
                     "in the TDLib database on this device — no bridge needed.",
@@ -137,8 +123,8 @@ fun SettingsScreen(vm: AppViewModel) {
             title = { Text("Log out of Telegram?", color = MainText) },
             text = {
                 Text(
-                    "The local Verity session is removed. You'll need to sign " +
-                        "in with your phone number again.",
+                    "The local Verity session is removed. You'll need to sign in " +
+                        "with your phone number again.",
                     color = DimText,
                 )
             },
@@ -174,7 +160,7 @@ private fun SectionLabel(text: String) {
 private fun InfoRow(
     label: String,
     value: String,
-    valueColor: androidx.compose.ui.graphics.Color = MainText,
+    valueColor: Color = MainText,
 ) {
     Row(Modifier.fillMaxWidth()) {
         Text(

@@ -1,5 +1,6 @@
 package sh.coobyk.verity
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,19 +13,18 @@ import sh.coobyk.verity.ui.VerityTheme
 
 class MainActivity : ComponentActivity() {
 
-    private val vm: AppViewModel by viewModels()
+    private val viewModel: AppViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // The app is always dark; force light status/nav icons even when the
-        // system is in light mode.
+        // The app is always dark; keep status/nav icons light in all system themes.
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
         setContent {
             VerityTheme {
-                VerityApp(vm)
+                VerityApp(viewModel)
             }
         }
     }

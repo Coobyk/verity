@@ -48,20 +48,114 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import org.drinkless.tdlib.TdApi
-import sh.coobyk.verity.data.TdRepository
+import sh.coobyk.verity.data.AuthState
 
 /**
- * Telegram login via TDLib: phone → code → optional 2FA password.
- * Driven entirely by the repo's auth state machine; styling matches the
- * rest of the app (pure black, pill inputs, inverted pill button).
+ * First-run fallback when the build has no Telegram API credentials baked in.
+ * The values are stored locally and used immediately.
  */
 @Composable
+fun CredentialsScreen(vm: AppViewModel) {
+    val error by vm.credentialsError.collectAsStateWithLifecycle()
+    val uriHandler = LocalUriHandler.current
+    var apiId by remember { mutableStateOf("") }
+    var apiHash by remember { mutableStateOf("") }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 380.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                "Verity",
+                color = MainText,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Connect your Telegram API credentials",
+                color = DimText,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(28.dp))
+
+            LoginField(
+                label = "API ID",
+                placeholder = "1234567",
+                value = apiId,
+                onValueChange = { apiId = it.filter(Char::isDigit) },
+                keyboardType = KeyboardType.Number,
+                secret = false,
+                enabled = true,
+                imeAction = ImeAction.Next,
+                onSubmit = {},
+            )
+            Spacer(Modifier.height(14.dp))
+            LoginField(
+                label = "API hash",
+                placeholder = "32-character hex hash",
+                value = apiHash,
+                onValueChange = { apiHash = it.trim() },
+                keyboardType = KeyboardType.Ascii,
+                secret = false,
+                enabled = true,
+                imeAction = ImeAction.Done,
+                autoFocus = false,
+                onSubmit = {
+                    if (apiId.isNotBlank() && apiHash.isNotBlank()) {
+                        vm.saveCredentials(apiId, apiHash)
+                    }
+                },
+            )
+
+            val err = error
+            if (err != null) {
+                Spacer(Modifier.height(14.dp))
+                ErrorCard(err)
+            }
+            Spacer(Modifier.height(14.dp))
+            PrimaryButton(
+                label = "Continue",
+                busy = false,
+                enabled = apiId.isNotBlank() && apiHash.isNotBlank(),
+                onClick = { vm.saveCredentials(apiId, apiHash) },
+            )
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { uriHandler.openUri("https://my.telegram.org") }) {
+                Text(
+                    "Open my.telegram.org",
+                    color = MainText,
+                    fontSize = 13.sp,
+                )
+            }
+            Text(
+                "Create an application under API development tools to get these. " +
+                    "They stay on this device and are never uploaded.",
+                color = DimText,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+/** Telegram login via TDLib: phone → code → optional 2FA password. */
+@Composable
 fun LoginScreen(vm: AppViewModel) {
-    val state by vm.authState.collectAsStateWithLifecycle()
+    val state by vm.auth.collectAsStateWithLifecycle()
     val error by vm.authError.collectAsStateWithLifecycle()
     val busy by vm.authBusy.collectAsStateWithLifecycle()
-    val codeInfo by vm.codeInfo.collectAsStateWithLifecycle()
-    val otherLink by vm.otherDeviceLink.collectAsStateWithLifecycle()
     val uriHandler = LocalUriHandler.current
 
     Box(
@@ -92,39 +186,41 @@ fun LoginScreen(vm: AppViewModel) {
             )
             Spacer(Modifier.height(28.dp))
 
-            when (state) {
-                is TdRepository.AuthState.Starting -> {
+            val current = state
+            when (current) {
+                is AuthState.Initializing -> {
                     CircularProgressIndicator(
                         color = DimText,
                         modifier = Modifier.size(28.dp),
                         strokeWidth = 2.dp,
                     )
                 }
-                is TdRepository.AuthState.WaitPhone -> LoginStep(
+                is AuthState.WaitPhone -> LoginStep(
                     label = "Phone number",
                     placeholder = "+1 555 123 4567",
                     keyboardType = KeyboardType.Phone,
                     secret = false,
                     busy = busy,
                     button = "Send code",
-                    onSubmit = vm::sendPhone,
+                    onSubmit = vm::submitPhone,
                 )
-                is TdRepository.AuthState.WaitCode -> CodeStep(
+                is AuthState.WaitCode -> CodeStep(
                     busy = busy,
-                    info = codeInfo,
-                    onSubmit = vm::sendCode,
+                    info = current.info,
+                    onSubmit = vm::submitCode,
                     onResend = vm::resendCode,
                 )
-                is TdRepository.AuthState.WaitPassword -> LoginStep(
+                is AuthState.WaitPassword -> LoginStep(
                     label = "Two-step password",
                     placeholder = "Password",
+                    hint = current.hint,
                     keyboardType = KeyboardType.Password,
                     secret = true,
                     busy = busy,
                     button = "Unlock",
-                    onSubmit = vm::sendPassword,
+                    onSubmit = vm::submitPassword,
                 )
-                is TdRepository.AuthState.WaitOtherDevice -> {
+                is AuthState.ConfirmOtherDevice -> {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             "Confirm this login in the Telegram app on another device.",
@@ -132,56 +228,54 @@ fun LoginScreen(vm: AppViewModel) {
                             fontSize = 14.sp,
                             textAlign = TextAlign.Center,
                         )
-                        if (!otherLink.isNullOrBlank()) {
-                            Spacer(Modifier.height(16.dp))
-                            Button(
-                                onClick = { uriHandler.openUri(otherLink!!) },
-                                shape = RoundedCornerShape(24.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MainText,
-                                    contentColor = VerityBlack,
-                                ),
-                            ) {
-                                Text("Open Telegram", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
+                        Spacer(Modifier.height(16.dp))
+                        PrimaryButton(
+                            label = "Open Telegram",
+                            busy = false,
+                            enabled = current.link.isNotBlank(),
+                            onClick = {
+                                runCatching { uriHandler.openUri(current.link) }
+                            },
+                        )
                     }
                 }
-                is TdRepository.AuthState.Ready -> {}
+                is AuthState.Ready -> {}
             }
 
             val err = error
             if (err != null) {
                 Spacer(Modifier.height(16.dp))
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(
-                            ErrorRed.copy(alpha = 0.12f),
-                            RoundedCornerShape(12.dp),
-                        )
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    Text(
-                        err,
-                        color = ErrorRed,
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                ErrorCard(err)
             }
         }
     }
 }
 
-private fun subtitleFor(state: TdRepository.AuthState): String = when (state) {
-    is TdRepository.AuthState.Starting -> "Connecting to Telegram…"
-    is TdRepository.AuthState.WaitPhone -> "Sign in with your Telegram phone number"
-    is TdRepository.AuthState.WaitCode -> "Enter the code Telegram sent you"
-    is TdRepository.AuthState.WaitPassword -> "Your account has two-step verification"
-    is TdRepository.AuthState.WaitOtherDevice -> "Check your other devices"
-    is TdRepository.AuthState.Ready -> ""
+private fun subtitleFor(state: AuthState): String = when (state) {
+    is AuthState.Initializing -> "Connecting to Telegram…"
+    is AuthState.WaitPhone -> "Sign in with your Telegram phone number"
+    is AuthState.WaitCode -> "Enter the code Telegram sent you"
+    is AuthState.WaitPassword -> "Your account has two-step verification"
+    is AuthState.ConfirmOtherDevice -> "Check your other devices"
+    is AuthState.Ready -> ""
+}
+
+@Composable
+private fun ErrorCard(message: String) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .background(ErrorRed.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+        Text(
+            message,
+            color = ErrorRed,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
 
 @Composable
@@ -213,7 +307,7 @@ private fun CodeStep(
         label = "Login code",
         placeholder = "Code",
         value = text,
-        onValueChange = { text = it.filter { c -> c.isDigit() }.take(6) },
+        onValueChange = { text = it.filter(Char::isDigit).take(6) },
         keyboardType = KeyboardType.NumberPassword,
         secret = true,
         enabled = !busy,
@@ -230,7 +324,10 @@ private fun CodeStep(
     if (canResend) {
         Spacer(Modifier.height(6.dp))
         TextButton(
-            onClick = onResend,
+            onClick = {
+                remaining = 60
+                onResend()
+            },
             enabled = !busy && remaining == 0,
             colors = ButtonDefaults.textButtonColors(
                 contentColor = MainText,
@@ -254,6 +351,7 @@ private fun LoginStep(
     busy: Boolean,
     button: String,
     onSubmit: (String) -> Unit,
+    hint: String = "",
 ) {
     var text by remember { mutableStateOf("") }
     var reveal by remember { mutableStateOf(false) }
@@ -285,6 +383,16 @@ private fun LoginStep(
             null
         },
     )
+    if (secret && hint.isNotBlank()) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Hint: $hint",
+            color = DimText,
+            fontSize = 12.sp,
+            modifier = Modifier.fillMaxWidth(),
+            textAlign = TextAlign.Center,
+        )
+    }
     Spacer(Modifier.height(14.dp))
     PrimaryButton(
         label = button,
@@ -305,11 +413,12 @@ private fun LoginField(
     enabled: Boolean,
     imeAction: ImeAction,
     onSubmit: () -> Unit,
+    autoFocus: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        runCatching { focusRequester.requestFocus() }
+        if (autoFocus) runCatching { focusRequester.requestFocus() }
     }
 
     Column(Modifier.fillMaxWidth()) {
