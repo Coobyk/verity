@@ -884,7 +884,7 @@ async fn handle_message(
     }
 }
 
-/// Send a turn-failure notice through Healthity (the owner's health
+/// Send a turn-failure report through Healthity (the owner's health
 /// reporter) when one is registered, keeping the main chat clean. Falls
 /// back to the bot's own DM when Healthity is missing or can't reach the
 /// owner yet.
@@ -896,7 +896,14 @@ async fn report_turn_failure(
     message_id: i64,
     detail: &str,
 ) {
-    let text = format!("uh — broke on my side: {detail}");
+    let text = format!(
+        "# Health report — turn failed\n\n\
+         - **Bot:** {}\n\
+         - **What:** a reply turn errored out\n\
+         - **Error:** {}\n\
+         - **Status:** still up — only that turn failed",
+        bot.name, detail
+    );
     let healthity = db_call(&env.db, |s| {
         Ok(s.list_bots()?
             .into_iter()
@@ -908,12 +915,23 @@ async fn report_turn_failure(
     if let (Some(owner), Some(hb)) = (env.owner_id, healthity) {
         if !hb.name.eq_ignore_ascii_case(&bot.name) {
             let hb_api = BotApi::new(&hb.token);
-            if hb_api.send_message(owner, &text, None).await.is_ok() {
+            if hb_api
+                .send_markdown_message(owner, &text, None)
+                .await
+                .is_ok()
+                || hb_api.send_message(owner, &text, None).await.is_ok()
+            {
                 return;
             }
         }
     }
-    let _ = api.send_message(chat_id, &text, Some(message_id)).await;
+    if api
+        .send_markdown_message(chat_id, &text, Some(message_id))
+        .await
+        .is_err()
+    {
+        let _ = api.send_message(chat_id, &text, Some(message_id)).await;
+    }
 }
 
 /// Pending-turn records left by a dead run. One key per message —

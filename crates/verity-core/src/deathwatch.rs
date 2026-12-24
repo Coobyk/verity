@@ -118,13 +118,38 @@ pub async fn watch(api: &BotApi, owner: i64) -> Result<()> {
                 continue;
             }
             maybe_enrich_report(&path).await;
-            if api.send_document(owner, &path, None).await.is_ok() {
+            let body = std::fs::read_to_string(&path).unwrap_or_default();
+            if send_report_markdown(api, owner, &body).await.is_ok() {
                 sent.insert(name.to_string());
                 mark_sent(name);
+                let _ = api.send_document(owner, &path, None).await;
             }
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
+}
+
+/// Post a death report into the owner's DM as Markdown, split at the
+/// Telegram cap. Rich messages carry the report; legacy Markdown and raw
+/// text are fallbacks when rich parsing rejects it.
+pub async fn send_report_markdown(api: &BotApi, owner: i64, body: &str) -> Result<()> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Ok(());
+    }
+    for part in crate::rich::split_markdown(body, crate::rich::RICH_LIMIT) {
+        let rich = crate::botapi::InputRichMessage::markdown(&part);
+        if api.send_rich_message(owner, rich, None).await.is_ok() {
+            continue;
+        }
+        warn!("rich death report rejected; falling back to legacy markdown");
+        for chunk in crate::rich::split_markdown_utf16(&part, crate::rich::TEXT_LIMIT) {
+            if api.send_markdown_message(owner, &chunk, None).await.is_err() {
+                api.send_message(owner, &chunk, None).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ai_enrichment_disabled() -> bool {
@@ -365,7 +390,7 @@ pub fn format_fallback_report(ctx: &CrashContext) -> String {
 pub async fn write_and_send_crash_report(ctx: &CrashContext) -> Result<PathBuf> {
     let report = author_crash_report(ctx).await;
     let path = write_report_file(&Config::home()?.join("deaths"), &report, unix_now())?;
-    match send_crash_report(&path, ctx).await {
+    match send_crash_report(&path).await {
         Ok(()) => {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 mark_sent(name);
@@ -376,25 +401,17 @@ pub async fn write_and_send_crash_report(ctx: &CrashContext) -> Result<PathBuf> 
     Ok(path)
 }
 
-async fn send_crash_report(path: &Path, ctx: &CrashContext) -> Result<()> {
+async fn send_crash_report(path: &Path) -> Result<()> {
     let cfg = Config::load()?;
     let owner = resolve_owner_id(&cfg).await?;
     let bot = report_bot(&Store::open(&Config::db_path()?)?)?
         .ok_or_else(|| Error::Other("no bots registered — cannot send crash report".into()))?;
-    send_crash_report_with(&BotApi::new(&bot.token), owner, path, ctx).await
+    send_crash_report_with(&BotApi::new(&bot.token), owner, path).await
 }
 
-async fn send_crash_report_with(
-    api: &BotApi,
-    owner: i64,
-    path: &Path,
-    ctx: &CrashContext,
-) -> Result<()> {
-    let alert = format!(
-        "Verity crash-limit reached: {} consecutive crashes (last exit {}, uptime {}s). Full death report attached.",
-        ctx.attempts, ctx.exit_status, ctx.uptime_secs
-    );
-    api.send_message(owner, &alert, None).await?;
+async fn send_crash_report_with(api: &BotApi, owner: i64, path: &Path) -> Result<()> {
+    let report = std::fs::read_to_string(path)?;
+    send_report_markdown(api, owner, &report).await?;
     api.send_document(owner, path, Some("Verity death report"))
         .await?;
     Ok(())
