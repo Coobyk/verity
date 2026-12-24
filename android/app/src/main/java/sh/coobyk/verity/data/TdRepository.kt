@@ -5,6 +5,7 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,13 +31,22 @@ data class Topic(val id: Long, val title: String)
 
 data class DirectChat(
     val userId: Long,
+    val chatId: Long,
     val name: String,
     val label: String,
     val available: Boolean,
+    val unread: Int = 0,
+    val lastPreview: String = "",
+    val lastDate: Long = 0L,
 )
 
+data class InlineMath(val offset: Int, val tex: String)
+
 sealed interface MsgBlock {
-    data class Text(val ft: TdApi.FormattedText) : MsgBlock
+    data class Text(
+        val ft: TdApi.FormattedText,
+        val inlineMath: List<InlineMath> = emptyList(),
+    ) : MsgBlock
     data class Math(val tex: String, val display: Boolean) : MsgBlock
 }
 
@@ -44,6 +54,8 @@ data class Reaction(
     val emoji: String,
     val count: Int,
     val chosen: Boolean,
+    /** Only standard-emoji reactions can be toggled by the client. */
+    val emojiType: Boolean = true,
 )
 
 data class ChatMessage(
@@ -55,6 +67,13 @@ data class ChatMessage(
     val reactions: List<Reaction> = emptyList(),
 )
 
+/** A streamed/incomplete bot reply (`UpdatePendingMessage`). */
+data class PendingMessage(
+    val draftId: Long,
+    val blocks: List<MsgBlock>,
+    val canStop: Boolean,
+)
+
 enum class ConversationKind { TOPIC, DM }
 
 data class Conversation(
@@ -63,9 +82,13 @@ data class Conversation(
     val title: String,
     val subtitle: String = "",
     val available: Boolean = true,
+    /** TDLib chat id; differs from [id] (user id) for some private chats. */
+    val chatId: Long = id,
 )
 
 class TdException(val code: Int, message: String) : Exception(message)
+
+private const val INLINE_MATH_PLACEHOLDER = '\uFFFC'
 
 /**
  * Data layer over TDLib (`libtdjni` + the generated `TdApi` classes, vendored
@@ -97,16 +120,31 @@ class TdRepository(context: Context) {
     val authError = MutableStateFlow<String?>(null)
     /** True while an auth request is in flight. */
     val authBusy = MutableStateFlow(false)
+    /** Code delivery info for the current `WaitCode` step (timeout, type). */
+    val codeInfo = MutableStateFlow<TdApi.AuthenticationCodeInfo?>(null)
+    /** `tg://` link offered by `WaitOtherDeviceConfirmation`. */
+    val otherDeviceLink = MutableStateFlow<String?>(null)
 
     /** TDLib connection to Telegram reached `ConnectionStateReady`. */
     val connected = MutableStateFlow(false)
     val me = MutableStateFlow<Long?>(null)
+    val meName = MutableStateFlow<String?>(null)
+    val meHandle = MutableStateFlow<String?>(null)
 
     val topics = MutableStateFlow<List<Topic>>(emptyList())
     val dms = MutableStateFlow<List<DirectChat>>(emptyList())
 
     /** Messages of the currently open conversation, oldest first. */
     val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+
+    /** Streamed draft of the bot's next reply in the open conversation. */
+    val pending = MutableStateFlow<PendingMessage?>(null)
+
+    /** True while the bot is typing in the open conversation. */
+    val typing = MutableStateFlow(false)
+
+    /** True while a chat-list refresh is in flight (pull-to-refresh). */
+    val loading = MutableStateFlow(false)
 
     /** One-shot status string surfaced as a snackbar. */
     val status = MutableStateFlow<String?>(null)
@@ -161,7 +199,12 @@ class TdRepository(context: Context) {
     private val refreshing = AtomicBoolean(false)
 
     @Volatile
-    private var refreshQueued = false
+    private var refreshAgain = false
+
+    private var refreshScheduled: Job? = null
+    private var pendingTimeout: Job? = null
+    private var typingTimeout: Job? = null
+    private var pendingPeriodSec = 30L
 
     init {
         // The vendored Client.java loads `tdjni` itself in a static block; do it
@@ -212,7 +255,23 @@ class TdRepository(context: Context) {
                 }
             }
 
-            TdApi.UpdateChatLastMessage.CONSTRUCTOR -> scheduleRefresh()
+            TdApi.UpdateChatLastMessage.CONSTRUCTOR -> {
+                val u = obj as TdApi.UpdateChatLastMessage
+                chats[u.chatId]?.let { it.lastMessage = u.lastMessage }
+                scheduleRefresh()
+            }
+
+            TdApi.UpdateChatReadInbox.CONSTRUCTOR -> {
+                val u = obj as TdApi.UpdateChatReadInbox
+                chats[u.chatId]?.let { it.unreadCount = u.unreadCount }
+                scheduleRefresh()
+            }
+
+            TdApi.UpdateChatPermissions.CONSTRUCTOR -> {
+                val u = obj as TdApi.UpdateChatPermissions
+                chats[u.chatId]?.let { it.permissions = u.permissions }
+                scheduleRefresh()
+            }
 
             TdApi.UpdateUser.CONSTRUCTOR -> {
                 cacheUser((obj as TdApi.UpdateUser).user)
@@ -231,6 +290,28 @@ class TdRepository(context: Context) {
 
             TdApi.UpdateNewMessage.CONSTRUCTOR ->
                 onNewMessage((obj as TdApi.UpdateNewMessage).message)
+
+            TdApi.UpdateMessageSendSucceeded.CONSTRUCTOR ->
+                onSendSucceeded(obj as TdApi.UpdateMessageSendSucceeded)
+
+            TdApi.UpdateMessageSendFailed.CONSTRUCTOR ->
+                onSendFailed(obj as TdApi.UpdateMessageSendFailed)
+
+            TdApi.UpdatePendingMessage.CONSTRUCTOR ->
+                onPendingMessage(obj as TdApi.UpdatePendingMessage)
+
+            TdApi.UpdateStopMessageDraft.CONSTRUCTOR -> {
+                val u = obj as TdApi.UpdateStopMessageDraft
+                val open = openConv
+                if (open != null && open.chatId == u.chatId &&
+                    pending.value?.draftId == u.draftId
+                ) {
+                    clearPending()
+                }
+            }
+
+            TdApi.UpdateChatAction.CONSTRUCTOR ->
+                onChatAction(obj as TdApi.UpdateChatAction)
 
             TdApi.UpdateMessageContent.CONSTRUCTOR -> {
                 val u = obj as TdApi.UpdateMessageContent
@@ -264,10 +345,11 @@ class TdRepository(context: Context) {
             TdApi.UpdateDeleteMessages.CONSTRUCTOR -> {
                 val u = obj as TdApi.UpdateDeleteMessages
                 val open = openConv
-                if (open != null && u.chatId == open.chatId && u.isPermanent) {
+                if (open != null && u.chatId == open.chatId) {
                     val gone = u.messageIds.toSet()
                     messages.update { list -> list.filterNot { it.id in gone } }
                 }
+                scheduleRefresh()
             }
 
             TdApi.UpdateConnectionState.CONSTRUCTOR -> {
@@ -284,20 +366,34 @@ class TdRepository(context: Context) {
     private fun onAuthState(state: TdApi.AuthorizationState) {
         when (state.constructor) {
             TdApi.AuthorizationStateWaitTdlibParameters.CONSTRUCTOR -> sendParameters()
-            TdApi.AuthorizationStateWaitPhoneNumber.CONSTRUCTOR ->
+            TdApi.AuthorizationStateWaitPhoneNumber.CONSTRUCTOR -> {
+                otherDeviceLink.value = null
+                codeInfo.value = null
                 setStep(AuthState.WaitPhone)
-            TdApi.AuthorizationStateWaitCode.CONSTRUCTOR ->
+            }
+            TdApi.AuthorizationStateWaitCode.CONSTRUCTOR -> {
+                codeInfo.value = (state as TdApi.AuthorizationStateWaitCode).codeInfo
                 setStep(AuthState.WaitCode)
-            TdApi.AuthorizationStateWaitPassword.CONSTRUCTOR ->
+            }
+            TdApi.AuthorizationStateWaitPassword.CONSTRUCTOR -> {
+                codeInfo.value = null
                 setStep(AuthState.WaitPassword)
-            TdApi.AuthorizationStateWaitOtherDeviceConfirmation.CONSTRUCTOR ->
+            }
+            TdApi.AuthorizationStateWaitOtherDeviceConfirmation.CONSTRUCTOR -> {
+                otherDeviceLink.value =
+                    (state as TdApi.AuthorizationStateWaitOtherDeviceConfirmation).link
                 setStep(AuthState.WaitOtherDevice)
+            }
             TdApi.AuthorizationStateReady.CONSTRUCTOR -> scope.launch { onReady() }
             TdApi.AuthorizationStateLoggingOut.CONSTRUCTOR,
             TdApi.AuthorizationStateClosing.CONSTRUCTOR
-            -> authState.value = AuthState.Starting
+            -> {
+                resetState()
+                authState.value = AuthState.Starting
+            }
             TdApi.AuthorizationStateClosed.CONSTRUCTOR -> {
                 // Session DB is wiped; a fresh client restarts the auth flow.
+                resetState()
                 authState.value = AuthState.Starting
                 newClient()
             }
@@ -337,16 +433,53 @@ class TdRepository(context: Context) {
     private suspend fun onReady() {
         authState.value = AuthState.Ready
         authBusy.value = false
-        runCatching { me.value = exec(TdApi.GetMe()).id }
+        authError.value = null
+        codeInfo.value = null
+        otherDeviceLink.value = null
+        runCatching {
+            val user = exec(TdApi.GetMe())
+            me.value = user.id
+            meName.value = displayName(user)
+            meHandle.value = user.usernames?.activeUsernames?.firstOrNull()
+        }
+        loadPendingPeriod()
         refreshChats()
     }
 
+    private fun resetState() {
+        pendingTimeout?.cancel()
+        typingTimeout?.cancel()
+        openConv = null
+        chats.clear()
+        users.clear()
+        topicChat.clear()
+        topicMsgId.clear()
+        avatarFileToUser.clear()
+        topics.value = emptyList()
+        dms.value = emptyList()
+        messages.value = emptyList()
+        pending.value = null
+        typing.value = false
+        avatars.value = emptyMap()
+        connected.value = false
+        loading.value = false
+        me.value = null
+        meName.value = null
+        meHandle.value = null
+        pendingPeriodSec = 30L
+    }
+
     fun sendPhone(phone: String) = authCall {
-        exec(TdApi.SetAuthenticationPhoneNumber(phone.trim(), null))
+        val normalized = phone.trim().filter { it.isDigit() || it == '+' }
+        exec(TdApi.SetAuthenticationPhoneNumber(normalized, null))
     }
 
     fun sendCode(code: String) = authCall {
         exec(TdApi.CheckAuthenticationCode(code.trim()))
+    }
+
+    fun resendCode() = authCall {
+        exec(TdApi.ResendAuthenticationCode(null))
     }
 
     fun sendPassword(password: String) = authCall {
@@ -354,6 +487,7 @@ class TdRepository(context: Context) {
     }
 
     fun logout() {
+        resetState()
         scope.launch {
             runCatching { exec(TdApi.LogOut()) }
                 .onFailure { status.value = it.message }
@@ -368,18 +502,47 @@ class TdRepository(context: Context) {
             try {
                 block()
             } catch (e: Exception) {
-                authError.value = e.message ?: e.javaClass.simpleName
+                authError.value = friendlyAuthError(e)
             } finally {
                 authBusy.value = false
             }
         }
     }
 
+    private fun friendlyAuthError(e: Exception): String {
+        val code = (e as? TdException)?.code ?: 0
+        val msg = e.message.orEmpty()
+        return when {
+            msg.startsWith("PHONE_NUMBER_INVALID") ->
+                "That phone number doesn't look right."
+            msg.startsWith("PHONE_NUMBER_BANNED") ->
+                "This phone number is banned from Telegram."
+            msg.startsWith("PHONE_CODE_INVALID") -> "That code isn't right."
+            msg.startsWith("PHONE_CODE_EXPIRED") ->
+                "That code expired. Request a new one."
+            msg.startsWith("PHONE_CODE_EMPTY") -> "Enter the code Telegram sent you."
+            msg.startsWith("PASSWORD_HASH_INVALID") -> "That password isn't right."
+            msg.startsWith("API_ID_INVALID") ->
+                "Telegram rejected the API credentials. Check tdlib.apiId/apiHash."
+            code == 420 -> {
+                val secs = Regex("\\d+").find(msg)?.value
+                if (secs != null) "Too many attempts. Try again in ${secs}s."
+                else "Too many attempts. Try again later."
+            }
+            msg.isBlank() -> "Something went wrong. Try again."
+            else -> msg
+        }
+    }
+
     /* ---- Chat listing ------------------------------------------------------ */
 
-    fun refreshChats() {
+    fun refreshChats(showSpinner: Boolean = true) {
         if (authState.value != AuthState.Ready) return
-        if (!refreshing.compareAndSet(false, true)) return
+        if (!refreshing.compareAndSet(false, true)) {
+            refreshAgain = true
+            return
+        }
+        loading.value = showSpinner
         scope.launch {
             try {
                 val ids = exec(TdApi.GetChats(TdApi.ChatListMain(), 200)).chatIds
@@ -398,9 +561,13 @@ class TdRepository(context: Context) {
                             if (user != null && user.type is TdApi.UserTypeBot) {
                                 dmRows += DirectChat(
                                     userId = type.userId,
+                                    chatId = chat.id,
                                     name = chat.title.ifBlank { displayName(user) },
                                     label = usernameLabel(user),
-                                    available = true,
+                                    available = chat.permissions.canSendBasicMessages,
+                                    unread = chat.unreadCount,
+                                    lastPreview = previewOf(chat.lastMessage),
+                                    lastDate = chat.lastMessage?.date?.toLong() ?: 0L,
                                 )
                             }
                         }
@@ -415,9 +582,14 @@ class TdRepository(context: Context) {
                 dms.value = dmRows.sortedBy { it.name.lowercase() }
                 topics.value = topicRows
             } catch (e: Exception) {
-                status.value = e.message ?: "Can't load chats"
+                if (dms.value.isEmpty()) status.value = e.message ?: "Can't load chats"
             } finally {
                 refreshing.set(false)
+                loading.value = false
+                if (refreshAgain) {
+                    refreshAgain = false
+                    refreshChats(showSpinner)
+                }
             }
         }
     }
@@ -439,12 +611,78 @@ class TdRepository(context: Context) {
     /** Debounced refresh — coalesces bursts of position/title/user updates. */
     private fun scheduleRefresh() {
         if (authState.value != AuthState.Ready) return
-        if (refreshQueued) return
-        refreshQueued = true
-        scope.launch {
-            delay(1500)
-            refreshQueued = false
-            refreshChats()
+        if (refreshScheduled?.isActive == true) return
+        refreshScheduled = scope.launch {
+            delay(600)
+            refreshChats(showSpinner = false)
+        }
+    }
+
+    private suspend fun loadPendingPeriod() {
+        val opt = runCatching {
+            exec(TdApi.GetOption("pending_text_message_period"))
+        }.getOrNull()
+        if (opt is TdApi.OptionValueInteger && opt.value > 0) {
+            pendingPeriodSec = opt.value.coerceIn(5, 300)
+        }
+    }
+
+    private fun previewOf(m: TdApi.Message?): String {
+        if (m == null) return ""
+        val raw = when (val c = m.content) {
+            is TdApi.MessageText -> c.text.text
+            is TdApi.MessageRichMessage -> richPlainText(c.message)
+            is TdApi.MessagePhoto -> c.caption.text.ifBlank { "[photo]" }
+            is TdApi.MessageVideo -> c.caption.text.ifBlank { "[video]" }
+            is TdApi.MessageDocument -> c.caption.text.ifBlank {
+                c.document.fileName.ifBlank { "[file]" }
+            }
+            is TdApi.MessageVoiceNote -> c.caption.text.ifBlank { "[voice]" }
+            is TdApi.MessageSticker -> "[sticker ${c.sticker.emoji}]"
+            is TdApi.MessageAnimatedEmoji -> c.emoji
+            else -> "[${c.javaClass.simpleName.removePrefix("Message").lowercase()}]"
+        }
+        return raw.replace(Regex("\\s+"), " ").trim().take(160)
+    }
+
+    private fun richPlainText(rm: TdApi.RichMessage): String =
+        rm.blocks.joinToString(" ") { b ->
+            when (b) {
+                is TdApi.PageBlockTitle -> richTextPlain(b.title)
+                is TdApi.PageBlockHeader -> richTextPlain(b.header)
+                is TdApi.PageBlockSubheader -> richTextPlain(b.subheader)
+                is TdApi.PageBlockKicker -> richTextPlain(b.kicker)
+                is TdApi.PageBlockFooter -> richTextPlain(b.footer)
+                is TdApi.PageBlockSectionHeading -> richTextPlain(b.text)
+                is TdApi.PageBlockParagraph -> richTextPlain(b.text)
+                is TdApi.PageBlockThinking -> richTextPlain(b.text)
+                is TdApi.PageBlockPreformatted -> richTextPlain(b.text)
+                is TdApi.PageBlockPullQuote -> richTextPlain(b.text)
+                is TdApi.PageBlockMathematicalExpression -> b.expression
+                is TdApi.PageBlockList -> b.items.joinToString(" ") { item ->
+                    item.blocks.filterIsInstance<TdApi.PageBlockParagraph>()
+                        .joinToString(" ") { richTextPlain(it.text) }
+                }
+                is TdApi.PageBlockBlockQuote ->
+                    b.blocks.filterIsInstance<TdApi.PageBlockParagraph>()
+                        .joinToString(" ") { richTextPlain(it.text) }
+                else -> ""
+            }
+        }.trim()
+
+    private fun richTextPlain(rt: TdApi.RichText?): String = when (rt) {
+        null -> ""
+        is TdApi.RichTextPlain -> rt.text
+        is TdApi.RichTexts -> rt.texts.joinToString("") { richTextPlain(it) }
+        is TdApi.RichTextMathematicalExpression -> rt.expression
+        is TdApi.RichTextCustomEmoji -> rt.alternativeText
+        else -> {
+            val t = try {
+                rt.javaClass.getField("text").get(rt) as? TdApi.RichText
+            } catch (_: Exception) {
+                null
+            }
+            richTextPlain(t)
         }
     }
 
@@ -452,8 +690,7 @@ class TdRepository(context: Context) {
 
     fun openChat(conv: Conversation) {
         val open = when (conv.kind) {
-            // For a private chat, chat.id == user.id.
-            ConversationKind.DM -> OpenConv(conv.id, 0L, 0L)
+            ConversationKind.DM -> OpenConv(conv.chatId, 0L, 0L)
             ConversationKind.TOPIC -> {
                 val chatId = topicChat[conv.id]
                 if (chatId == null) {
@@ -466,12 +703,23 @@ class TdRepository(context: Context) {
         }
         openConv = open
         messages.value = emptyList()
-        scope.launch { loadHistory(open) }
+        clearPending()
+        typing.value = false
+        scope.launch {
+            runCatching { exec(TdApi.OpenChat(open.chatId)) }
+            loadHistory(open)
+        }
     }
 
     fun closeChat() {
+        val open = openConv
         openConv = null
         messages.value = emptyList()
+        clearPending()
+        typing.value = false
+        if (open != null) {
+            scope.launch { runCatching { exec(TdApi.CloseChat(open.chatId)) } }
+        }
     }
 
     private suspend fun loadHistory(open: OpenConv) {
@@ -497,11 +745,12 @@ class TdRepository(context: Context) {
                     exec(
                         TdApi.GetChatHistory(open.chatId, from, 0, 100, false),
                     ).messages
-                } ?: break
+                }
+                if (page.isEmpty()) break
                 val fresh = if (from == 0L) page.toList() else page.drop(1)
                 if (fresh.isEmpty()) {
-                    // Short/empty page can mean TDLib's server fetch is
-                    // still in flight — wait a beat and retry the call.
+                    // The page held only fromMessageId; the server fetch may
+                    // still be in flight. Retry a couple of times, then stop.
                     if (++idle >= 4) break
                     delay(400)
                     continue
@@ -514,29 +763,157 @@ class TdRepository(context: Context) {
             if (openConv === open) status.value = e.message ?: "Can't load history"
             return
         }
-        val rows = all.map { toChatMessage(it) }.sortedBy { it.id }
+        val rows = all.map { toChatMessage(it) }
         if (openConv === open) {
-            messages.value = rows
+            // Merge instead of replace: a live message may have arrived while
+            // we were paging, and replacing would drop it.
+            messages.update { existing ->
+                val byId = LinkedHashMap<Long, ChatMessage>()
+                rows.forEach { byId[it.id] = it }
+                existing.forEach { byId.putIfAbsent(it.id, it) }
+                byId.values.sortedBy(sortKey)
+            }
+            val ids = rows.map { it.id }.filter { it > 0 }.toLongArray()
+            if (ids.isNotEmpty()) {
+                runCatching {
+                    exec(TdApi.ViewMessages(open.chatId, ids, null, true))
+                }
+            }
         }
     }
 
     private fun onNewMessage(m: TdApi.Message) {
+        val inThread = (m.topicId as? TdApi.MessageTopicForum)?.forumTopicId?.toLong() ?: 0L
+        // Any incoming message invalidates a pending (streamed) reply in the thread.
+        clearPendingFor(m.chatId, inThread)
         val open = openConv
-        val inThread =
-            (m.topicId as? TdApi.MessageTopicForum)?.forumTopicId?.toLong()
         if (open != null && m.chatId == open.chatId &&
             (open.topicId == 0L || inThread == open.topicId)
         ) {
+            typing.value = false
             scope.launch {
                 val row = toChatMessage(m)
                 messages.update { list ->
                     if (list.any { it.id == row.id }) list
                     else (list + row).sortedBy(sortKey)
                 }
+                if (row.id > 0) {
+                    runCatching {
+                        exec(
+                            TdApi.ViewMessages(
+                                open.chatId, longArrayOf(row.id), null, true,
+                            ),
+                        )
+                    }
+                }
             }
-        } else {
-            // Activity in a chat we haven't listed yet.
-            scheduleRefresh()
+        }
+        scheduleRefresh()
+    }
+
+    private fun onSendSucceeded(u: TdApi.UpdateMessageSendSucceeded) {
+        val open = openConv
+        if (open != null && u.message.chatId == open.chatId) {
+            scope.launch {
+                val row = toChatMessage(u.message)
+                messages.update { list ->
+                    val rest = list.filterNot { it.id == u.oldMessageId || it.id == row.id }
+                    (rest + row).sortedBy(sortKey)
+                }
+            }
+        }
+        scheduleRefresh()
+    }
+
+    private fun onSendFailed(u: TdApi.UpdateMessageSendFailed) {
+        val open = openConv
+        if (open != null && u.message.chatId == open.chatId) {
+            messages.update { list -> list.filterNot { it.id == u.oldMessageId } }
+        }
+        status.value = "Message not sent: ${u.error.message.ifBlank { "unknown error" }}"
+        scheduleRefresh()
+    }
+
+    private fun onPendingMessage(u: TdApi.UpdatePendingMessage) {
+        val open = openConv ?: return
+        if (u.chatId != open.chatId) return
+        val thread = u.forumTopicId.toLong()
+        if (open.topicId != 0L && thread != open.topicId) return
+        scope.launch {
+            val blocks = contentBlocksForPending(u.content)
+            if (openConv !== open) return@launch
+            pending.value = PendingMessage(
+                draftId = u.draftId,
+                blocks = blocks,
+                canStop = u.canStop,
+            )
+            schedulePendingTimeout(open.chatId, thread, u.draftId)
+        }
+    }
+
+    private fun schedulePendingTimeout(chatId: Long, threadId: Long, draftId: Long) {
+        pendingTimeout?.cancel()
+        pendingTimeout = scope.launch {
+            delay(pendingPeriodSec * 1000L)
+            val open = openConv
+            if (open != null && open.chatId == chatId &&
+                (open.topicId == 0L || open.topicId == threadId) &&
+                pending.value?.draftId == draftId
+            ) {
+                clearPending()
+            }
+        }
+    }
+
+    private fun clearPendingFor(chatId: Long, threadId: Long) {
+        val open = openConv ?: return
+        if (open.chatId == chatId &&
+            (open.topicId == 0L || open.topicId == threadId)
+        ) {
+            clearPending()
+        }
+    }
+
+    private fun clearPending() {
+        pendingTimeout?.cancel()
+        pendingTimeout = null
+        pending.value = null
+    }
+
+    /** Stops the bot's streamed reply, if the server allows it. */
+    fun stopPending() {
+        val open = openConv ?: return
+        val p = pending.value ?: return
+        clearPending()
+        scope.launch {
+            runCatching {
+                exec(
+                    TdApi.StopPendingMessage(
+                        open.chatId,
+                        if (open.topicId == 0L) null
+                        else TdApi.MessageTopicForum(open.topicId.toInt()),
+                        p.draftId,
+                    ),
+                )
+            }.onFailure { status.value = it.message ?: "Couldn't stop generation" }
+        }
+    }
+
+    private fun onChatAction(u: TdApi.UpdateChatAction) {
+        val open = openConv ?: return
+        if (u.chatId != open.chatId) return
+        val thread = (u.topicId as? TdApi.MessageTopicForum)?.forumTopicId?.toLong() ?: 0L
+        if (open.topicId != 0L && thread != open.topicId) return
+        val senderId = (u.senderId as? TdApi.MessageSenderUser)?.userId
+        val isBot = senderId != null && senderId != me.value
+        val typingNow = isBot && u.action is TdApi.ChatActionTyping
+        typing.value = typingNow
+        typingTimeout?.cancel()
+        if (typingNow) {
+            typingTimeout = scope.launch {
+                delay(6000)
+                typing.value = false
+            }
         }
     }
 
@@ -631,24 +1008,53 @@ class TdRepository(context: Context) {
             if (r.totalCount <= 0) {
                 null
             } else {
+                val emojiType = r.type is TdApi.ReactionTypeEmoji
                 Reaction(
-                    when (val t = r.type) {
+                    emoji = when (val t = r.type) {
                         is TdApi.ReactionTypeEmoji -> t.emoji
                         is TdApi.ReactionTypeCustomEmoji -> "✨"
                         else -> "⭐" // paid
                     },
-                    r.totalCount,
-                    r.isChosen,
+                    count = r.totalCount,
+                    chosen = r.isChosen,
+                    emojiType = emojiType,
                 )
             }
         }
 
-    /** Adds/removes a standard-emoji reaction on a message in the open chat. */
+    /** Adds/removes a standard-emoji reaction, optimistically. */
     fun toggleReaction(messageId: Long, r: Reaction) {
+        if (!r.emojiType) return
         val open = openConv ?: return
+        messages.update { list ->
+            list.map { m ->
+                if (m.id != messageId) {
+                    m
+                } else {
+                    var found = false
+                    val updated = m.reactions.mapNotNull { existing ->
+                        if (existing.emoji != r.emoji) {
+                            existing
+                        } else {
+                            found = true
+                            val count = existing.count + if (existing.chosen) -1 else 1
+                            if (count <= 0) null
+                            else existing.copy(count = count, chosen = !existing.chosen)
+                        }
+                    }.let { list ->
+                        if (!found && !r.chosen) {
+                            list + Reaction(r.emoji, 1, true)
+                        } else {
+                            list
+                        }
+                    }
+                    m.copy(reactions = updated)
+                }
+            }
+        }
         scope.launch {
+            val type = TdApi.ReactionTypeEmoji(r.emoji)
             runCatching {
-                val type = TdApi.ReactionTypeEmoji(r.emoji)
                 if (r.chosen) {
                     exec<TdApi.Ok>(
                         TdApi.RemoveMessageReaction(open.chatId, messageId, type),
@@ -660,9 +1066,30 @@ class TdRepository(context: Context) {
                         ),
                     )
                 }
-            }.onFailure { status.value = it.message ?: "Reaction failed" }
+            }.onFailure {
+                status.value = it.message ?: "Reaction failed"
+                // Roll back to the server's view.
+                runCatching {
+                    val m = exec(TdApi.GetMessage(open.chatId, messageId))
+                    val reactions = toReactions(m.interactionInfo)
+                    messages.update { list ->
+                        list.map {
+                            if (it.id == messageId) it.copy(reactions = reactions) else it
+                        }
+                    }
+                }
+            }
         }
     }
+
+    private suspend fun contentBlocksForPending(content: TdApi.MessageContent): List<MsgBlock> =
+        when (val c = content) {
+            is TdApi.MessageText -> textOnly(c.text)
+            is TdApi.MessageRichMessage -> richToBlocks(c.message)
+            else -> textOnly(
+                plain("[${c.javaClass.simpleName.removePrefix("Message")}]"),
+            )
+        }
 
     private suspend fun contentBlocks(
         chatId: Long,
@@ -673,7 +1100,7 @@ class TdRepository(context: Context) {
             is TdApi.MessageText -> textOnly(c.text)
             is TdApi.MessageRichMessage -> {
                 var rm = c.message
-                if (!rm.isFull) {
+                if (!rm.isFull && messageId > 0) {
                     rm = runCatching {
                         exec(TdApi.GetFullRichMessage(chatId, messageId))
                     }.getOrNull() ?: rm
@@ -708,14 +1135,16 @@ class TdRepository(context: Context) {
     private class Flatten {
         val sb = StringBuilder()
         val entities = mutableListOf<TdApi.TextEntity>()
+        val inlineMath = mutableListOf<InlineMath>()
         val blocks = mutableListOf<MsgBlock>()
 
         /** Emits the pending text run as a Text block and resets the builder. */
         fun flush() {
-            val ft = result()
-            if (ft.text.isNotBlank()) blocks += MsgBlock.Text(ft)
+            val (ft, math) = resultPair()
+            if (ft.text.isNotBlank()) blocks += MsgBlock.Text(ft, math)
             sb.clear()
             entities.clear()
+            inlineMath.clear()
         }
 
         fun span(type: TdApi.TextEntityType, body: () -> Unit) {
@@ -758,8 +1187,10 @@ class TdRepository(context: Context) {
                     }
                 is TdApi.RichTextCustomEmoji -> sb.append(rt.alternativeText)
                 is TdApi.RichTextMathematicalExpression -> {
-                    flush()
-                    blocks += MsgBlock.Math(rt.expression, display = false)
+                    // Keep inline math inside the text flow; the UI swaps the
+                    // placeholder for a rendered image.
+                    inlineMath += InlineMath(sb.length, rt.expression)
+                    sb.append(INLINE_MATH_PLACEHOLDER)
                 }
                 is TdApi.RichTextIcon -> Unit
                 is TdApi.RichTextAnchor -> Unit
@@ -888,17 +1319,56 @@ class TdRepository(context: Context) {
             sb.append(s)
         }
 
-        fun result(): TdApi.FormattedText {
-            var end = sb.length
-            while (end > 0 && sb[end - 1] == '\n') end--
-            val out = sb.substring(0, end).replace(Regex("\n{3,}"), "\n\n")
-            // Re-anchor entity offsets if the leading text was trimmed — we
-            // never trim the front, so offsets stay valid.
-            return TdApi.FormattedText(
-                out,
-                entities.toTypedArray().filter { it.offset + it.length <= out.length }
-                    .toTypedArray(),
-            )
+        fun resultPair(): Pair<TdApi.FormattedText, List<InlineMath>> {
+            val raw = sb.toString()
+            var end = raw.length
+            while (end > 0 && raw[end - 1] == '\n') end--
+            val out = StringBuilder(end)
+            // Map raw index -> output index so entity/inline-math offsets stay
+            // valid when runs of 3+ newlines collapse into a paragraph break.
+            val map = IntArray(end + 1)
+            var i = 0
+            while (i < end) {
+                if (raw[i] == '\n' && i + 2 < end &&
+                    raw[i + 1] == '\n' && raw[i + 2] == '\n'
+                ) {
+                    val outStart = out.length
+                    out.append("\n\n")
+                    var j = i
+                    while (j < end && raw[j] == '\n') {
+                        map[j] = outStart + 2
+                        j++
+                    }
+                    map[j] = out.length
+                    i = j
+                } else {
+                    map[i] = out.length
+                    out.append(raw[i])
+                    i++
+                }
+            }
+            map[end] = out.length
+
+            val adjusted = entities.mapNotNull { e ->
+                val start = e.offset.coerceIn(0, end)
+                val stop = (e.offset + e.length).coerceIn(start, end)
+                val newStart = map[start]
+                val newStop = map[stop]
+                if (newStop > newStart) {
+                    TdApi.TextEntity(newStart, newStop - newStart, e.type)
+                } else {
+                    null
+                }
+            }
+            val math = inlineMath.mapNotNull { m ->
+                val idx = m.offset.coerceIn(0, end)
+                if (raw.getOrNull(idx) == INLINE_MATH_PLACEHOLDER) {
+                    m.copy(offset = map[idx])
+                } else {
+                    null
+                }
+            }
+            return TdApi.FormattedText(out.toString(), adjusted.toTypedArray()) to math
         }
     }
 

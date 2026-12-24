@@ -12,6 +12,7 @@ import sh.coobyk.verity.data.ChatMessage
 import sh.coobyk.verity.data.Conversation
 import sh.coobyk.verity.data.DirectChat
 import sh.coobyk.verity.data.MsgBlock
+import sh.coobyk.verity.data.PendingMessage
 import sh.coobyk.verity.data.Reaction
 import sh.coobyk.verity.data.TdRepository
 import sh.coobyk.verity.data.Topic
@@ -25,9 +26,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     data class UiState(
         val me: Long? = null,
+        val meName: String? = null,
+        val meHandle: String? = null,
         val topics: List<Topic> = emptyList(),
         val dms: List<DirectChat> = emptyList(),
         val connected: Boolean = false,
+        val loading: Boolean = false,
         /** One-shot message consumed by the snackbar; null when idle. */
         val status: String? = null,
         /** userId -> local path of downloaded profile photo. */
@@ -39,6 +43,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val ui = MutableStateFlow(UiState())
     val conversation = MutableStateFlow<Conversation?>(null)
     val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val pending = MutableStateFlow<PendingMessage?>(null)
+    val typing = MutableStateFlow(false)
     val showSettings = MutableStateFlow(false)
     val sending = MutableStateFlow(false)
 
@@ -69,15 +75,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val authState = repo.authState
     val authError = repo.authError
     val authBusy = repo.authBusy
+    val codeInfo = repo.codeInfo
+    val otherDeviceLink = repo.otherDeviceLink
 
     private var optimisticId = 0L
 
     init {
         viewModelScope.launch { repo.me.collect { v -> ui.update { it.copy(me = v) } } }
+        viewModelScope.launch {
+            repo.meName.collect { v -> ui.update { it.copy(meName = v) } }
+        }
+        viewModelScope.launch {
+            repo.meHandle.collect { v -> ui.update { it.copy(meHandle = v) } }
+        }
         viewModelScope.launch { repo.topics.collect { v -> ui.update { it.copy(topics = v) } } }
         viewModelScope.launch { repo.dms.collect { v -> ui.update { it.copy(dms = v) } } }
         viewModelScope.launch {
             repo.connected.collect { v -> ui.update { it.copy(connected = v) } }
+        }
+        viewModelScope.launch {
+            repo.loading.collect { v -> ui.update { it.copy(loading = v) } }
         }
         viewModelScope.launch {
             repo.avatars.collect { v -> ui.update { it.copy(avatars = v) } }
@@ -92,11 +109,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // Repo already scopes `messages` to the open conversation.
         viewModelScope.launch { repo.messages.collect { v -> messages.value = v } }
+        viewModelScope.launch { repo.pending.collect { v -> pending.value = v } }
+        viewModelScope.launch { repo.typing.collect { v -> typing.value = v } }
     }
 
     /** Called via LifecycleResumeEffect; refreshes lists on resume. */
     fun setForeground(fg: Boolean) {
-        if (fg) repo.refreshChats()
+        if (fg) repo.refreshChats(showSpinner = false)
     }
 
     fun open(conv: Conversation) {
@@ -129,6 +148,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun sendPhone(phone: String) = repo.sendPhone(phone)
     fun sendCode(code: String) = repo.sendCode(code)
+    fun resendCode() = repo.resendCode()
     fun sendPassword(password: String) = repo.sendPassword(password)
 
     fun logout() {
@@ -165,5 +185,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleReaction(msgId: Long, r: Reaction) {
         if (conversation.value == null) return
         repo.toggleReaction(msgId, r)
+    }
+
+    fun stopPending() {
+        repo.stopPending()
     }
 }

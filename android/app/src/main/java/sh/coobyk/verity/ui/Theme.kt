@@ -14,6 +14,9 @@ val BubbleFill = Color(0xFF2F3336)
 val ComposerFill = Color(0xFF16181C)
 val ChosenChip = Color(0xFF20304A)
 val ErrorRed = Color(0xFFF4212E)
+val OnlineGreen = Color(0xFF00BA7C)
+val LinkBlue = Color(0xFF1D9BF0)
+val CodeFill = Color(0xFF16181C)
 
 private val scheme = darkColorScheme(
     background = VerityBlack,
@@ -22,10 +25,16 @@ private val scheme = darkColorScheme(
     onSurface = MainText,
     surfaceVariant = ComposerFill,
     onSurfaceVariant = DimText,
+    surfaceContainer = ComposerFill,
+    surfaceContainerLow = ComposerFill,
+    surfaceContainerHigh = ComposerFill,
+    surfaceContainerHighest = BubbleFill,
+    surfaceContainerLowest = VerityBlack,
     primary = MainText,
     onPrimary = VerityBlack,
     secondary = DimText,
     outline = Hairline,
+    outlineVariant = Hairline,
 )
 
 @Composable

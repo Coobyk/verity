@@ -1,29 +1,37 @@
 package sh.coobyk.verity.ui
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,12 +60,32 @@ import kotlinx.coroutines.withContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import sh.coobyk.verity.data.Conversation
 import sh.coobyk.verity.data.ConversationKind
+import sh.coobyk.verity.data.DirectChat
+import sh.coobyk.verity.data.Topic
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ListScreen(vm: AppViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val pinned by vm.pinned.collectAsStateWithLifecycle()
+
+    val topics = remember(ui.topics, pinned) {
+        ui.topics.sortedWith(
+            compareByDescending<Topic> { "topic-${it.id}" in pinned }
+                .thenBy { it.title.lowercase() },
+        )
+    }
+    val dms = remember(ui.dms, pinned) {
+        ui.dms.sortedWith(
+            compareByDescending<DirectChat> { "dm-${it.userId}" in pinned }
+                .thenByDescending { it.lastDate }
+                .thenBy { it.name.lowercase() },
+        )
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -73,11 +101,20 @@ fun ListScreen(vm: AppViewModel) {
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                 )
-                Text(
-                    if (ui.connected) "Connected" else "Offline",
-                    color = if (ui.connected) DimText else ErrorRed,
-                    fontSize = 13.sp,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (ui.connected) OnlineGreen else ErrorRed),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (ui.connected) "Connected" else "Offline",
+                        color = if (ui.connected) DimText else ErrorRed,
+                        fontSize = 13.sp,
+                    )
+                }
             }
             IconButton(onClick = { vm.openSettings() }) {
                 Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = DimText)
@@ -85,87 +122,125 @@ fun ListScreen(vm: AppViewModel) {
         }
         HorizontalDivider(color = Hairline, thickness = 0.5.dp)
 
-        LazyColumn(Modifier.fillMaxSize()) {
-            item { SectionHeader("Topics") }
-            if (ui.topics.isEmpty()) {
-                item { EmptyHint(if (ui.connected) "No topics yet" else "Connecting to Telegram…") }
-            }
-            items(
-                // Stable sort keeps name order inside pinned/unpinned groups.
-                ui.topics.sortedByDescending { "topic-${it.id}" in pinned },
-                key = { "topic-${it.id}" },
-            ) { t ->
-                Box(Modifier.animateItem()) {
-                val key = "topic-${t.id}"
-                var menu by remember { mutableStateOf(false) }
-                ConversationRow(
-                    title = t.title,
-                    subtitle = "",
-                    dimmed = false,
-                    pinned = key in pinned,
-                    onLongClick = { menu = true },
-                    onClick = {
-                        vm.open(
-                            Conversation(
-                                kind = ConversationKind.TOPIC,
-                                id = t.id,
+        val pullState = rememberPullToRefreshState()
+        PullToRefreshBox(
+            isRefreshing = ui.loading,
+            onRefresh = { vm.refresh() },
+            state = pullState,
+            modifier = Modifier.fillMaxSize(),
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = ui.loading,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    containerColor = ComposerFill,
+                    color = MainText,
+                )
+            },
+        ) {
+            LazyColumn(Modifier.fillMaxSize()) {
+                if (topics.isNotEmpty()) {
+                    item { SectionHeader("Topics") }
+                    items(topics, key = { "topic-${it.id}" }) { t ->
+                        Box(Modifier.animateItem()) {
+                            val key = "topic-${t.id}"
+                            var menu by remember { mutableStateOf(false) }
+                            ConversationRow(
                                 title = t.title,
-                            ),
-                        )
-                    },
-                )
-                PinMenu(
-                    expanded = menu,
-                    pinned = key in pinned,
-                    onDismiss = { menu = false },
-                    onToggle = { vm.togglePin(key) },
-                )
+                                subtitle = "",
+                                dimmed = false,
+                                pinned = key in pinned,
+                                onLongClick = { menu = true },
+                                onClick = {
+                                    vm.open(
+                                        Conversation(
+                                            kind = ConversationKind.TOPIC,
+                                            id = t.id,
+                                            title = t.title,
+                                        ),
+                                    )
+                                },
+                            )
+                            PinMenu(
+                                expanded = menu,
+                                pinned = key in pinned,
+                                onDismiss = { menu = false },
+                                onToggle = { vm.togglePin(key) },
+                            )
+                        }
+                    }
                 }
-            }
 
-            item { SectionHeader("Direct") }
-            if (ui.dms.isEmpty()) {
-                item { EmptyHint(if (ui.connected) "No direct chats" else "—") }
-            }
-            items(
-                ui.dms.sortedByDescending { "dm-${it.userId}" in pinned },
-                key = { "dm-${it.userId}" },
-            ) { d ->
-                Box(Modifier.animateItem()) {
-                val key = "dm-${d.userId}"
-                var menu by remember { mutableStateOf(false) }
-                val subtitle = listOfNotNull(
-                    d.label.ifBlank { null },
-                    if (d.available) null else "unavailable",
-                ).joinToString(" · ")
-                ConversationRow(
-                    title = d.name,
-                    subtitle = subtitle,
-                    dimmed = !d.available,
-                    pinned = key in pinned,
-                    avatarPath = ui.avatars[d.userId],
-                    onLongClick = { menu = true },
-                    onClick = {
-                        vm.open(
-                            Conversation(
-                                kind = ConversationKind.DM,
-                                id = d.userId,
-                                title = d.name,
-                                subtitle = d.label,
-                                available = d.available,
-                            ),
+                if (topics.isNotEmpty() || dms.isNotEmpty()) {
+                    item { SectionHeader("Direct") }
+                }
+                if (dms.isEmpty()) {
+                    item {
+                        EmptyHint(
+                            when {
+                                !ui.connected -> "Connecting to Telegram…"
+                                ui.loading -> ""
+                                else -> "No bot chats yet. Start a chat with Verity " +
+                                    "on Telegram and it will show up here."
+                            },
                         )
-                    },
-                )
-                PinMenu(
-                    expanded = menu,
-                    pinned = key in pinned,
-                    onDismiss = { menu = false },
-                    onToggle = { vm.togglePin(key) },
-                )
+                    }
+                }
+                items(dms, key = { "dm-${it.userId}" }) { d ->
+                    Box(Modifier.animateItem()) {
+                        val key = "dm-${d.userId}"
+                        var menu by remember { mutableStateOf(false) }
+                        ConversationRow(
+                            title = d.name,
+                            subtitle = d.lastPreview.ifBlank { d.label },
+                            dimmed = !d.available,
+                            pinned = key in pinned,
+                            avatarPath = ui.avatars[d.userId],
+                            unread = d.unread,
+                            trailingText = listTime(d.lastDate),
+                            onLongClick = { menu = true },
+                            onClick = {
+                                vm.open(
+                                    Conversation(
+                                        kind = ConversationKind.DM,
+                                        id = d.userId,
+                                        title = d.name,
+                                        subtitle = d.label,
+                                        available = d.available,
+                                        chatId = d.chatId,
+                                    ),
+                                )
+                            },
+                        )
+                        PinMenu(
+                            expanded = menu,
+                            pinned = key in pinned,
+                            onDismiss = { menu = false },
+                            onToggle = { vm.togglePin(key) },
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+private fun listTime(epochSec: Long): String {
+    if (epochSec <= 0L) return ""
+    return try {
+        val zone = ZoneId.systemDefault()
+        val dt = Instant.ofEpochSecond(epochSec).atZone(zone)
+        val today = LocalDate.now(zone)
+        when {
+            dt.toLocalDate() == today ->
+                dt.format(DateTimeFormatter.ofPattern("HH:mm"))
+            dt.toLocalDate() == today.minusDays(1) -> "Yesterday"
+            dt.year == today.year ->
+                dt.format(DateTimeFormatter.ofPattern("MMM d"))
+            else -> dt.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))
+        }
+    } catch (_: Exception) {
+        ""
     }
 }
 
@@ -198,14 +273,13 @@ internal fun UserAvatar(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val bmp by produceState<ImageBitmap?>(null, path) {
-        value = if (path == null) {
-            null
-        } else {
-            withContext(Dispatchers.Default) {
-                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }
-                    .getOrNull()
-            }
+    val cached = remember(path) { path?.let { AvatarCache.get(it) } }
+    val bmp by produceState<ImageBitmap?>(cached, path) {
+        if (value != null || path == null) return@produceState
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }
+                .getOrNull()
+                ?.also { AvatarCache.put(path, it) }
         }
     }
     val b = bmp
@@ -228,6 +302,16 @@ internal fun UserAvatar(
                 fontWeight = FontWeight.SemiBold,
             )
         }
+    }
+}
+
+private object AvatarCache {
+    private val cache = LruCache<String, ImageBitmap>(32)
+
+    fun get(path: String): ImageBitmap? = cache.get(path)
+
+    fun put(path: String, bitmap: ImageBitmap) {
+        cache.put(path, bitmap)
     }
 }
 
@@ -295,6 +379,8 @@ private fun ConversationRow(
     onClick: () -> Unit,
     pinned: Boolean = false,
     avatarPath: String? = null,
+    unread: Int = 0,
+    trailingText: String = "",
     onLongClick: (() -> Unit)? = null,
 ) {
     Row(
@@ -311,15 +397,16 @@ private fun ConversationRow(
                 title,
                 color = MainText,
                 fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = if (unread > 0) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             if (subtitle.isNotBlank()) {
                 Text(
                     subtitle,
-                    color = DimText,
+                    color = if (unread > 0) MainText else DimText,
                     fontSize = 13.sp,
+                    fontWeight = if (unread > 0) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -332,6 +419,35 @@ private fun ConversationRow(
                 tint = DimText,
                 modifier = Modifier.size(15.dp).graphicsLayer { rotationZ = 45f },
             )
+            Spacer(Modifier.width(6.dp))
+        }
+        if (trailingText.isNotBlank() || unread > 0) {
+            Column(horizontalAlignment = Alignment.End) {
+                if (trailingText.isNotBlank()) {
+                    Text(
+                        trailingText,
+                        color = DimText,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
+                }
+                if (unread > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(MainText)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            if (unread > 99) "99+" else unread.toString(),
+                            color = VerityBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
         }
     }
     HorizontalDivider(color = Hairline, thickness = 0.5.dp)
