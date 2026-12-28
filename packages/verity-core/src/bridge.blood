@@ -1279,7 +1279,6 @@ fn typing_poll(move typing: std.sync.Shared<std.sync.Mutex<Vec<verity.core.typin
 pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
     let _ = try { verity.core.store.kv_set("boot", "1")?; () } catch { _ => () }
     let _ = try verity.core.store.init()
-    let _ = try { verity.core.store.kv_del_prefix("pending:".clone())?; () } catch { _ => () }
     let cfg = verity.core.config.Config.load()
     let owner = cfg.owner_id
     log("verity bridge starting")
