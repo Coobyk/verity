@@ -28,3 +28,6 @@ out/
 *.lib
 *.o
 *.obj
+
+# Blood liveness state
+.state/
