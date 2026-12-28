@@ -1,0 +1,160 @@
+namespace verity.core.reply
+
+pub const RICH_LIMIT: u64 = 32768
+pub const TEXT_LIMIT: u64 = 4096
+
+pub fn split_bubbles(reply: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let current = std.bytes.Bytes.new()
+    for line in reply.lines() {
+        if line.trim() == ":::split:::" {
+            let text = current.to_str() ?? ""
+            if text.trim().len() > 0 { out.push(owned(text.trim())) }
+            current = std.bytes.Bytes.new()
+            continue
+        }
+        current.push_str(line)
+        current.push_str("\n")
+    }
+    let tail = current.to_str() ?? ""
+    if tail.trim().len() > 0 { out.push(owned(tail.trim())) }
+    if out.len() == 0 { out.push(owned(reply.trim())) }
+    out
+}
+
+pub fn split_markdown(text: str, limit: u64) -> Vec<str> {
+    if text.len() <= limit {
+        let one = Vec.new<str>()
+        one.push(owned(text))
+        return one
+    }
+    let out = Vec.new<str>()
+    let current = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if current.len() + line.len() + 1 > limit && current.len() > 0 {
+            out.push(owned((current.to_str() ?? "").trim_end()))
+            current = std.bytes.Bytes.new()
+        }
+        while line.len() > limit {
+            // Split an overlong single line at a char boundary.
+            let cut = std.text.floor_char_boundary(line, limit)
+            out.push(owned(line[0..cut]))
+            let rest = line[cut..line.len()]
+            current.push_str(rest)
+            current.push_str("\n")
+            break
+        }
+        if current.len() <= limit {
+            current.push_str(line)
+            current.push_str("\n")
+        }
+    }
+    let tail = current.to_str() ?? ""
+    if tail.trim().len() > 0 { out.push(owned(tail.trim_end())) }
+    out
+}
+
+pub fn parse_stream_mode(value: str) -> str {
+    let t = value.trim()
+    if t == "draft" { "draft" } else if t == "rich_draft" { "rich_draft" } else { "off" }
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+/// UTF-16 code-unit length (Telegram's plain-message limit is counted in
+/// UTF-16 units, not bytes or codepoints).
+pub fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        if c > 0xFFFF { n = n + 2 } else { n = n + 1 }
+    }
+    n
+}
+
+fn fence_marker(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.starts_with("```") { return Option.Some("```".clone()) }
+    if t.starts_with("~~~") { return Option.Some("~~~".clone()) }
+    Option.None
+}
+
+/// Split markdown for Telegram's plain-text limit, counting UTF-16 units and
+/// keeping fenced code blocks whole by closing and reopening the fence.
+pub fn split_markdown_utf16(text: str, limit: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if utf16_len(text) <= limit {
+        out.push(owned(text))
+        return out
+    }
+    let cur = std.bytes.Bytes.new()
+    let cur_units: u64 = 0
+    let fence: Option<str> = .None
+    for line in text.lines() {
+        let line_units = utf16_len(line) + 1
+        if cur_units + line_units > limit && cur_units > 0 {
+            if fence is .Some(f) {
+                cur.push_str(f)
+                cur.push_str("\n")
+            }
+            out.push(owned((cur.to_str() ?? "").trim_end()))
+            cur.clear()
+            cur_units = 0
+            if fence is .Some(f) {
+                cur.push_str(f)
+                cur.push_str("\n")
+                cur_units = utf16_len(f) + 1
+            }
+        }
+        if line_units > limit {
+            // Hard-split an overlong line at a character boundary.
+            let pieces = split_hard_utf16(line, limit)
+            for piece in pieces {
+                if cur_units + utf16_len(piece) + 1 > limit && cur_units > 0 {
+                    out.push(owned((cur.to_str() ?? "").trim_end()))
+                    cur.clear()
+                    cur_units = 0
+                }
+                cur.push_str(piece)
+                cur.push_str("\n")
+                cur_units = cur_units + utf16_len(piece) + 1
+            }
+        } else {
+            cur.push_str(line)
+            cur.push_str("\n")
+            cur_units = cur_units + line_units
+        }
+        let mk = fence_marker(line)
+        if mk is .Some(m) {
+            match fence {
+                .Some(_) => { fence = Option.None }
+                .None => { fence = Option.Some(m) }
+            }
+        }
+    }
+    let tail = (cur.to_str() ?? "").trim_end()
+    if tail.len() > 0 { out.push(owned(tail)) }
+    if out.len() == 0 { out.push(owned(text)) }
+    out
+}
+
+fn split_hard_utf16(line: str, limit: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let used: u64 = 0
+    for c in line.chars() {
+        let w: u64 = if c > 0xFFFF { 2 } else { 1 }
+        if used + w > limit && cur.len() > 0 {
+            out.push(owned(cur.to_str() ?? ""))
+            cur.clear()
+            used = 0
+        }
+        cur.push_str(std.text.from_scalar(c))
+        used = used + w
+    }
+    if cur.len() > 0 { out.push(owned(cur.to_str() ?? "")) }
+    out
+}

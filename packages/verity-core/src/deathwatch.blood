@@ -1,0 +1,204 @@
+namespace verity.core.deathwatch
+
+// Death reports and their delivery. `deaths/` holds Markdown reports; the
+// ledger in `~/.local/state/verity-deaths-sent` remembers posted filenames
+// so restarts never repost. Mirrors the Rust `deathwatch` module.
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => "$h/.local/state"
+        .None => ".local/state"
+    }
+}
+
+fn ledger_path() -> str needs { std.sys.Env } {
+    "${state_dir()}/verity-deaths-sent"
+}
+
+fn legacy_ledger_path() -> str needs { std.sys.Env } {
+    "${state_dir()}/verity-healthity-sent"
+}
+
+fn deaths_dir() -> str needs { std.sys.Env } {
+    "${verity.core.config.home()}/deaths"
+}
+
+fn load_sent(ledger: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let text: str = try { std.sys.Fs.read_text(ledger)? } catch { _ => owned("") }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() > 0 { out.push(owned(t)) }
+    }
+    out
+}
+
+fn is_sent(sent: Vec<str>, name: str) -> bool {
+    for n in sent {
+        if n == name { return true }
+    }
+    false
+}
+
+fn mark_sent(name: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = ledger_path()
+    let _ = try { std.sys.Fs.make_dir_all(state_dir())?; () } catch { _ => () }
+    let old: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => owned("") }
+    let next = "${old}$name\n"
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(next))?; () } catch { _ => () }
+}
+
+/// The bot that delivers death reports: the roster's Healthity bot when
+/// registered, otherwise the lead bot.
+pub fn report_bot() -> Option<verity.core.store.Bot> needs { sql.Db } {
+    match try verity.core.store.list_bots() {
+        .Ok(bots) => {
+            for b in bots {
+                if std.text.lower(b.name.clone()) == "healthity" {
+                    return Option.Some(b.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    match try verity.core.store.primary_bot() {
+        .Ok(b) => b,
+        .Err(_) => Option.None,
+    }
+}
+
+fn ai_enrichment_disabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("VERITY_DEATHWATCH_NO_AI") is .Some(_)
+}
+
+fn needs_ai_investigation(body: str) -> bool {
+    !body.contains("## AI Investigation")
+}
+
+fn clip(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars { return owned(text) }
+    let boundary = std.text.floor_char_boundary(text, max_chars)
+    let out = owned(text[0..boundary])
+    out.push("\n…[truncated]")
+    out
+}
+
+fn crash_report_argv() -> Vec<str> needs { std.sys.Env } {
+    match std.sys.Env.var("VERITY_CRASH_REPORT_ACP") {
+        .Some(v) => {
+            let out = Vec.new<str>()
+            for piece in v.split_whitespace() {
+                out.push(owned(piece))
+            }
+            out
+        }
+        .None => {
+            let out = Vec.new<str>()
+            out.push("agentastic".clone())
+            out.push("acp".clone())
+            out
+        }
+    }
+}
+
+/// Best-effort AI investigation appended to a bare watchdog report, mirroring
+/// the Rust deathwatch. Failure is never fatal: the raw report is still sent.
+fn maybe_enrich_report(path: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client } {
+    if ai_enrichment_disabled() { return }
+    let raw: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return }
+    if !needs_ai_investigation(raw) { return }
+    let body_clipped = clip(raw.clone(), 16000)
+    let prompt = "You are Verity's death investigator. Analyze this raw watchdog death report, named `$name`. You may inspect the repository, git history, source files, and local logs. Permissions are auto-approved. Return concise Markdown analysis only: likely cause, evidence, and the smallest fix or next diagnostic step. Do not repeat the raw report.\n\nRaw report:\n\n$body_clipped"
+    let ctx = verity.core.harness.TurnContext {
+        bot_name: "death-investigator".clone(),
+        instructions: "Investigate the crash and report findings tersely.".clone(),
+        memory: Vec.new<(str, str)>(),
+        history: Vec.new<(str, str)>(),
+        peers: Vec.new<str>(),
+        first_contact: false,
+        cwd: verity.core.config.home(),
+        model: Option.Some(verity.core.config.Config.load().work_model()),
+        mcp_servers: Vec.new<str>(),
+        history_summary: Option.None,
+        repo_dir: verity.core.config.home(),
+    }
+    let provider = verity.core.harness.Provider.Acp { argv: crash_report_argv() }
+    let sessions = verity.core.acp.new_sessions()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let run: Result<verity.core.harness.TurnOutput, verity.core.harness.TurnError> = try {
+        .Ok(verity.core.harness.run(mut sessions, "death-investigator".clone(), provider, ctx, prompt, cancel)?)
+    } catch { e => .Err(e) }
+    verity.core.acp.drop_all(move sessions)
+    std.sync.Shared.release_atomic(move cancel)
+    match run {
+        .Ok(out) => {
+            let analysis = out.reply.trim()
+            if analysis.len() > 0 {
+                let next = "${raw.trim_end()}\n\n## AI Investigation\n\n$analysis\n"
+                let _ = try { std.sys.Fs.write(path, std.bytes.of_str(next))?; () } catch { _ => () }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Watch the deaths dir, sending each new `*.md` to the owner as a document
+/// through `api`. A failed send is retried on the next pass (every 10s).
+pub fn watch(api: verity.core.botapi.BotApi, owner: Option<i64>) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let deaths = deaths_dir()
+    let ledger = ledger_path()
+    let _ = try { std.sys.Fs.make_dir_all(state_dir())?; () } catch { _ => () }
+    let sent = load_sent(ledger.clone())
+    let legacy = load_sent(legacy_ledger_path())
+    for name in legacy {
+        if !is_sent(sent, name.clone()) { sent.push(name.clone()) }
+    }
+    let owner_id = owner
+    while true {
+        let names = Vec.new<str>()
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(deaths.clone())? } catch { _ => Vec.new<std.sys.DirEntry>() }
+        for e in entries {
+            let n = e.name
+            if n.ends_with(".md") { names.push(owned(n)) }
+        }
+        names.sort()
+        for name in names {
+            if is_sent(sent, name.clone()) { continue }
+            match owner_id {
+                .None => break,
+                .Some(owner) => {
+                    let path = "${deaths}/$name"
+                    maybe_enrich_report(path.clone(), name.clone())
+                    let raw: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => owned("") }
+                    let body = owned(raw)
+                    let body_trim = body.trim()
+                    if body_trim.len() > 0 {
+                        let parts = verity.core.reply.split_markdown_utf16(body_trim, verity.core.reply.TEXT_LIMIT)
+                        let all_ok = true
+                        for part in parts {
+                            let md_ok = try { verity.core.botapi.send_markdown_message(api, owner, part, Option.None)?; true } catch { _ => false }
+                            if !md_ok {
+                                let plain_ok = try { verity.core.botapi.send_message(api, owner, part, Option.None)?; true } catch { _ => false }
+                                if !plain_ok { all_ok = false }
+                            }
+                        }
+                        if all_ok {
+                            let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => Vec.new<u8>() }
+                            let caption: Option<str> = Option.Some("death report — $name")
+                            let _ = try verity.core.botapi.send_document_bytes(api, owner, name.clone(), data, caption)
+                            sent.push(name.clone())
+                            mark_sent(name.clone())
+                        }
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.seconds(10))
+    }
+}

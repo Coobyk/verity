@@ -1,0 +1,44 @@
+namespace verity.core.tailscale
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+pub fn available() -> bool needs { std.sys.Process } {
+    verity.core.exec.capture_cmd("tailscale", Vec.new<str>()) is .Some(c) && c.stderr.contains("Usage")
+}
+
+pub fn serve(port: u16) -> bool needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("serve")
+    args.push("--bg")
+    args.push("--https=443")
+    args.push("http://127.0.0.1:$port")
+    match verity.core.exec.capture_cmd("tailscale", args) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+}
+
+pub fn serve_off() -> bool needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("serve")
+    args.push("--https=443")
+    args.push("off")
+    match verity.core.exec.capture_cmd("tailscale", args) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+}
+
+pub fn serve_status() -> str needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("serve")
+    args.push("status")
+    match verity.core.exec.capture_cmd("tailscale", args) {
+        .Some(c) => owned(c.stdout),
+        .None => "tailscale unavailable".clone(),
+    }
+}

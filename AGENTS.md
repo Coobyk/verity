@@ -7,33 +7,34 @@ machine, one owner — DMs from anyone else are ignored.
 
 ## Workspace layout
 
-- `crates/verity-core` — all machinery: `bridge.rs` (runtime: polling,
-  turn orchestration), `turn_coord.rs` (per-bot turn/reply timing),
-  `harness.rs` (echo/pi/ACP providers), `history.rs` (Markdown history
-  and auto-compaction), `reminders.rs` (unified reminders), `mcp.rs`
-  (MCP connect-link plumbing), `voice.rs` (incoming voice-note CPU
-  transcription), `mtproto.rs` (user-side session), `botapi.rs` (Bot
-  API), `store.rs` (sqlite), `config.rs` (config + settings keys),
-  `desktop.rs` (shared GUI backend), `backup.rs`, `api.rs` (mobile JSON
-  API + webhooks/MCP endpoints), `supervisor.rs`, `deathwatch.rs`
-- `crates/verity-cli` — the `verity` binary: setup wizard, settings,
-  serve, supervise, bot management
-- `crates/verity-gui` — Rune desktop app; `worker.rs` is a thin adapter
-  over `verity_core::desktop`
-- `crates/verity-winui-host` — JSON-lines stdin/stdout bridge for the
-  WinUI shell; also a thin adapter over `verity_core::desktop`
+Blood workspace (root): `workspace.blood`, `package.lock`, `packages/`.
 
-Do NOT duplicate backend logic into the frontends — it belongs in
-`verity_core::desktop` (this was a deliberate refactor; both frontends
-used to carry drifting copies).
+- `packages/verity-core` — all machinery: `bridge.blood` (runtime: polling,
+  turn orchestration), `turn_coord.blood` (per-bot turn/reply timing),
+  `harness.blood` + `acp.blood` (echo/pi/ACP providers), `history.blood`
+  (Markdown history and auto-compaction), `reminders.blood` (unified
+  reminders), `mcp.blood` (MCP connect-link plumbing), `voice.blood`
+  (incoming voice-note CPU transcription), `mtproto*.blood` (user-side
+  session), `botapi.blood` (Bot API), `store.blood` (sqlite),
+  `config.blood` (config + settings keys), `web.blood` + `tailscale.blood`
+  (web surface), `backup.blood`, `supervisor.blood`, `deathwatch.blood`
+- `packages/verity-cli` — the `verity` binary: setup wizard, settings,
+  serve, supervise, web, bot management
+- `packages/verity-core/*_tests.blood` — unit tests plus the marker
+  parity fixture in `fixtures/marker_parity.md`
+
+The Rune desktop GUI, WinUI host, and Android/WinUI clients are gone; the
+Tailscale-gated web surface replaces them. See `README.md`, `PARITY.md`,
+`docs/architecture.md`, and `spec/`.
 
 ## Build & verify
 
-- `CARGO_INCREMENTAL=0 cargo check --workspace` — fast compile check
-- `CARGO_INCREMENTAL=0 cargo test -p verity-core -p verity-gui -p verity-winui-host`
-  — full suite, currently 83 + 7 + 3 tests
-- Release binary: `cargo build --release -p verity-cli`
-- Run: `verity serve` (foreground bridge), `verity supervise` (supervised)
+- `blood check` — compile check
+- `blood test` — full suite (currently 60 tests)
+- `scripts/check.sh` — CI gate: `blood pkg fetch && blood check && blood test`
+- Binary: `blood build verity.cli.main -o ./build/verity`
+- Run: `verity serve` (foreground bridge), `verity supervise` (supervised),
+  `verity web` (browser surface)
 
 ## Privacy boundary (the repo is PUBLIC)
 
@@ -49,8 +50,8 @@ used to carry drifting copies).
 
 ## Architecture rules that matter
 
-- **Single persistent ACP session per bot** (`(spec, bot)`). `harness.rs`
-  keeps one `agentastic acp` process per bot lane and reuses its session.
+- **Single persistent ACP session per bot** (`(spec, bot)`). `harness.blood` /
+  `acp.blood` keeps one `agentastic acp` process per bot lane and reuses its session.
   Model switches happen dynamically over ACP `session/set_config_option`;
   `agentastic:code-free-high` maps to `model = "agentastic:code-free"` +
   the agent's reasoning option (`reasoning_effort` on Agentastic,
@@ -102,10 +103,10 @@ used to carry drifting copies).
 - **Models are free-tier only** unless the user explicitly says
   otherwise: work/subagent default `agentastic:code-free-high`, chat
   default `agentastic:code-free-low` (fast-lane heuristic `quick_prompt`
-  in bridge.rs decides). Never default to lightning/paid variants.
+  in `bridge.blood` decides). Never default to lightning/paid variants.
 - **Settings keys** live once in `verity_core::config::SETTINGS`; the
   CLI menu (`verity settings`), Telegram `/settings` + `/set`, and the
-  GUI settings screen all edit through `Config::get/set` — add new keys
+  web settings screen all edit through the config registry — add new keys
   there, not ad-hoc.
 - **Markers**: agent replies may carry `:::…:::` markers the bridge
   strips and acts on (remember, send, quiz, backup, tell, remind, split).
@@ -125,8 +126,8 @@ used to carry drifting copies).
 
 ## Conventions
 
-- Rust 2024, async tokio, `tracing` for logs (bridge), anyhow in cli,
-  crate `Error` in core.
+- Blood (toolchain pinned in `workspace.blood`), stdlib-only spawn-free code.
+  Errors are returned as `Result`; logs go through the bridge helpers.
 - Bot replies are chat-casual: no salutations, terse.
 - Config/session/sqlite live in the verity home (this machine: the repo
   checkout itself, `~/verity/config.toml`).

@@ -1,0 +1,139 @@
+namespace verity.core.botfather
+
+// Create a bot through @BotFather over the MTProto user session, mirroring
+// Rust's Tg::create_bot.
+
+fn is_token_word(w: str) -> bool {
+    let idx = try { w.find(":")? } catch { _ => return false }
+    if idx == 0 { return false }
+    let i: u64 = 0
+    while i < idx {
+        let c = w.byte(i)
+        if c < 48 || c > 57 { return false }
+        i = i + 1
+    }
+    let tail = w[idx + 1..w.len()]
+    if tail.len() < 30 { return false }
+    let j: u64 = 0
+    while j < tail.len() {
+        let c = tail.byte(j)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if !ok { return false }
+        j = j + 1
+    }
+    true
+}
+
+fn trim_punct(w: str) -> str {
+    let e = w.len()
+    while e > 0 {
+        let c = w.byte(e - 1)
+        if c == 46 || c == 44 || c == 59 || c == 58 || c == 33 || c == 63 || c == 41 || c == 93 || c == 125 || c == 39 || c == 34 {
+            e = e - 1
+        } else { break }
+    }
+    owned(w[0..e])
+}
+
+/// Find a BotFather token (`123456789:AA…`) in a reply.
+pub fn extract_token(text: str) -> Option<str> {
+    for w in text.split_whitespace() {
+        let clean = trim_punct(w)
+        if is_token_word(clean) {
+            return Option.Some(clean)
+        }
+    }
+    Option.None
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn max_msg_id(msgs: Vec<verity.core.mtproto_tl.HistoryMessage>) -> i32 {
+    let m: i32 = 0
+    for x in msgs {
+        if x.id > m { m = x.id }
+    }
+    m
+}
+
+/// Text of inbound (not `out`) messages with id greater than `after`.
+fn reply_text(msgs: Vec<verity.core.mtproto_tl.HistoryMessage>, after: i32) -> str {
+    let out = "".clone()
+    for x in msgs {
+        if !x.out && x.id > after {
+            if out.len() > 0 { out.push("\n") }
+            out.push(x.text.trim())
+        }
+    }
+    out
+}
+
+fn last_botfather_id(mut c: verity.core.mtproto_client.Client, peer: verity.core.mtproto_tl.ResolvedPeer) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let msgs = verity.core.mtproto_client.history(mut c, peer.user_id, peer.access_hash, 5)
+    max_msg_id(msgs)
+}
+
+fn wait_reply(mut c: verity.core.mtproto_client.Client, peer: verity.core.mtproto_tl.ResolvedPeer, after: i32) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let tries: u64 = 0
+    while tries < 25 {
+        tries = tries + 1
+        std.time.sleep(std.time.seconds(1))
+        let msgs = verity.core.mtproto_client.history(mut c, peer.user_id, peer.access_hash, 5)
+        let text = reply_text(msgs, after)
+        if text.len() > 0 { return Option.Some(text) }
+    }
+    Option.None
+}
+
+/// Send a message to @BotFather and return its reply text.
+pub fn bf_send(mut c: verity.core.mtproto_client.Client, text: str) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let bf = verity.core.mtproto_client.resolve_username(mut c, "BotFather".clone()) ?? return Option.None
+    let last = last_botfather_id(mut c, bf)
+    if !verity.core.mtproto_client.send_message(mut c, bf.user_id, bf.access_hash, text) { return Option.None }
+    wait_reply(mut c, bf, last)
+}
+
+/// List bot labels BotFather shows for /mybots (lines that look like @usernames).
+pub fn my_bots(mut c: verity.core.mtproto_client.Client) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let out = Vec.new<str>()
+    match bf_send(mut c, "/mybots".clone()) {
+        .Some(reply) => {
+            for line in reply.lines() {
+                let t = line.trim()
+                if t.starts_with("@") { out.push(owned(t)) }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Ask @BotFather to delete a bot by its @username.
+pub fn delete_bot(mut c: verity.core.mtproto_client.Client, username: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let _ = bf_send(mut c, "/deletebot".clone()) ?? return false
+    let _ = bf_send(mut c, username) ?? return false
+    bf_send(mut c, "Yes, I am totally sure.".clone()) ?? return false
+    true
+}
+
+/// Run the @BotFather /newbot conversation and return the fresh bot token.
+pub fn create_bot(mut c: verity.core.mtproto_client.Client, name: str, username: str) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let bf = verity.core.mtproto_client.resolve_username(mut c, "BotFather".clone()) ?? return Option.None
+    let last0 = last_botfather_id(mut c, bf)
+    if !verity.core.mtproto_client.send_message(mut c, bf.user_id, bf.access_hash, "/newbot") { return Option.None }
+    let _ = wait_reply(mut c, bf, last0) ?? return Option.None
+    let last1 = last_botfather_id(mut c, bf)
+    if !verity.core.mtproto_client.send_message(mut c, bf.user_id, bf.access_hash, name) { return Option.None }
+    let _ = wait_reply(mut c, bf, last1) ?? return Option.None
+    let last2 = last_botfather_id(mut c, bf)
+    if !verity.core.mtproto_client.send_message(mut c, bf.user_id, bf.access_hash, username) { return Option.None }
+    let done = wait_reply(mut c, bf, last2) ?? return Option.None
+    match extract_token(done) {
+        .Some(t) => Option.Some(t),
+        .None => Option.None,
+    }
+}

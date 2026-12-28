@@ -1,0 +1,36 @@
+namespace verity.core.typing_tests
+
+test "typing tracker records and expires" {
+    provide { std.sys.Clock.Live } {
+        let entries = Vec.new<verity.core.typing.Entry>()
+        verity.core.typing.record(mut entries, 123, true, 15000)
+        assert verity.core.typing.is_typing(entries, 123)
+        assert !verity.core.typing.is_typing(entries, 456)
+        verity.core.typing.record(mut entries, 123, false, 15000)
+        assert !verity.core.typing.is_typing(entries, 123)
+    }
+}
+
+test "updates difference builder and typing extraction" {
+    let b = verity.core.mtproto_updates.build_get_difference(10, 20, 30)
+    assert b.len() == 20
+    assert b[0] == 0x63 && b[1] == 0xf7 && b[2] == 0xc2 && b[3] == 0x19
+    // synthetic difference containing two updateUserTyping entries
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(0xf49ca0)
+    // updateUserTyping(0x2a17bf5c) flags=0 user_id=77 action=sendMessageTypingAction(0x16bf744e)
+    buf.push_u32_le(0x2a17bf5c)
+    buf.push_u32_le(0)
+    buf.push_u64_le(77)
+    buf.push_u32_le(0x16bf744e)
+    // second: cancel
+    buf.push_u32_le(0x2a17bf5c)
+    buf.push_u32_le(0)
+    buf.push_u64_le(88)
+    buf.push_u32_le(0xfd5ec8f5)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let evs = verity.core.mtproto_updates.extract_typing(bytes)
+    assert evs.len() == 2
+    assert evs[0].user_id == 77 && evs[0].active
+    assert evs[1].user_id == 88 && !evs[1].active
+}

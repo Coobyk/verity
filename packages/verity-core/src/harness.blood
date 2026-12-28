@@ -1,0 +1,222 @@
+namespace verity.core.harness
+
+pub struct TurnContext {
+    pub bot_name: str
+    pub instructions: str = ""
+    pub memory: Vec<(str, str)> = Vec.new<(str, str)>()
+    pub history: Vec<(str, str)> = Vec.new<(str, str)>()
+    pub peers: Vec<str> = Vec.new<str>()
+    pub first_contact: bool = false
+    pub cwd: str = "."
+    pub model: Option<str> = .None
+    pub mcp_servers: Vec<str> = Vec.new<str>()
+    pub history_summary: Option<str> = .None
+    pub repo_dir: str = "~/verity"
+    pub stream_mode: str = "off"
+    pub chat_id: i64 = 0
+    pub api_token: str = ""
+}
+
+pub struct TurnOutput {
+    pub reply: str,
+}
+
+pub enum TurnError {
+    Failed { message: str },
+    Cancelled,
+}
+
+pub enum Provider {
+    Echo,
+    Pi { bin: str },
+    Acp { argv: Vec<str> },
+}
+
+pub fn parse_provider(spec: str, pi_bin: Option<str>) -> Provider {
+    let t = spec.trim()
+    if t == "echo" {
+        return Provider.Echo
+    }
+    if t == "pi" || t == "pirs" {
+        return Provider.Pi { bin: owned(pi_bin ?? t) }
+    }
+    if t.starts_with("acp:") {
+        let command = t[4..].trim()
+        let argv = Vec.new<str>()
+        for piece in command.split_whitespace() {
+            argv.push(owned(piece))
+        }
+        if argv.len() == 0 {
+            argv.push("agentastic")
+            argv.push("acp")
+        }
+        return Provider.Acp { argv }
+    }
+    let argv = Vec.new<str>()
+    argv.push("agentastic")
+    argv.push("acp")
+    Provider.Acp { argv }
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn trunc_tail(text: str, max: u64) -> str {
+    let len = text.len()
+    if len <= max { return text.clone() }
+    let start = std.text.floor_char_boundary(text, len - max)
+    owned(text[start..len])
+}
+
+pub fn system_prompt(ctx: TurnContext) -> str {
+    let repo_dir = if ctx.repo_dir.len() > 0 { ctx.repo_dir } else { "~/verity" }
+    let s = "You are ${ctx.bot_name}, a close-friend teammate bot in one ongoing Telegram DM.\n"
+    s.push("This is a single main conversational thread: keep continuity, remember what is going on, and text naturally like a real person (Poke vibe), not like email or a support ticket. No salutations or greeting prefixes — get straight to it.\n")
+    s.push("Match the user's energy: a greeting or small talk gets a short, casual reply in kind. Never invent tasks or angle for work.\n\n")
+    s.push("Delegation rule: answer chat and quick questions directly. For real work — coding, self-edits, research, web searching, file analysis, MCP-backed services — delegate to subagents running the work model (${verity.core.config.DEFAULT_WORK_MODEL}). Spawn as many parallel subagents as the task needs, wait for them, then synthesize the result in your own casual voice.\n\n")
+    s.push("Zero commands: never tell the user to run slash commands or manage machinery themselves. Handle reminders, settings, MCP connections, history lookups, restarts, and similar needs through natural conversation and the markers below.\n\n")
+    s.push("Your personal workspace is `${ctx.cwd}`. Your Markdown conversation history lives there: `history/latest.md`, `history/YYYY/MM/YYYY-MM-DD.md`, and `history/summaries/`.\n\n")
+    s.push("You ARE this codebase: the Verity workspace at `$repo_dir`. When the owner wants a capability or behavior changed, that is a code edit. The repo is PUBLIC: never commit or push private data — `config.toml`, `state.sqlite*`, `*.session`, memory dumps, chat transcripts, media, backups, tokens, or keys.\n\n")
+    s.push("Follow these standing instructions:\n")
+    s.push(ctx.instructions)
+    s.push("\n")
+    if ctx.first_contact {
+        s.push("\nThis is the first message this user has ever sent you — open by addressing them by name with a quick warm hello, then be casual. Only this once.\n")
+    }
+    if ctx.history_summary is .Some(summary) {
+        if summary.trim().len() > 0 {
+            s.push("\nLonger-term history excerpt from `history/latest.md`:\n")
+            s.push(summary)
+            s.push("\n")
+        }
+    }
+    if ctx.memory.len() > 0 {
+        s.push("\nWhat you remember:\n")
+        for entry in ctx.memory {
+            s.push("- ${entry.0}: ${entry.1}\n")
+        }
+    }
+    if ctx.history.len() > 0 {
+        s.push("\nRecent messages in this DM (oldest first):\n")
+        for entry in ctx.history {
+            s.push("${entry.0}: ${entry.1}\n")
+        }
+    }
+    if ctx.peers.len() > 0 {
+        s.push("\nYour teammates: ${std.text.join(ctx.peers, ", ")}. They are reachable with the `tell` marker below.\n")
+    }
+    s.push("\nReply for Telegram Rich Markdown: GFM, tables, and LaTeX formulas are supported. Keep it concise.\n")
+    s.push("Machine-control markers must be exactly on their own lines; the bridge strips and acts on them. Available markers:\n")
+    s.push("- `:::remember key = value:::` — persist a fact as memory.\n")
+    s.push("- `:::remind <when> | <message>:::` — create a one-shot or recurring reminder.\n")
+    s.push("- `:::remind_cancel <id>:::` — cancel a reminder.\n")
+    s.push("- `:::mcp_link:::` or `:::mcp_link <preset>:::` — send a private MCP connect link.\n")
+    s.push("- `:::split:::` — split a casual reply into multiple short bubbles.\n")
+    s.push("- `:::silent:::` — stay silent when a proactive check does not need to bother the user.\n")
+    s.push("- `:::backup:::` — archive ~/verity into this DM as a file.\n")
+    s.push("- `:::restart:::` / `:::shutdown:::` — restart or stop the bridge after your reply posts.\n")
+    s.push("- `:::clear:::` / `:::clearchat:::` / `:::reset:::` — destructive ops requiring a human quiz.\n")
+    s.push("- `:::tell name: what to do:::` — hand work to a teammate bot.\n")
+    s.push("- `:::spawn label: task:::` — fan out up to three short-lived helpers.\n")
+    s.push("- `:::bot_new name | token | instructions | provider:::` — register a new teammate bot.\n")
+    s
+}
+
+fn full_prompt(ctx: TurnContext, prompt: str) -> str {
+    let out = system_prompt(ctx)
+    out.push("\n\n---\n\n")
+    out.push(prompt)
+    out
+}
+
+fn run_pi(bin: str, ctx: TurnContext, prompt: str) -> TurnOutput needs { std.sys.Process } fails { TurnError } {
+    let full = full_prompt(ctx, prompt)
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--mode")
+    std.sys.arg(mut cmd, "print")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, full)
+    if ctx.model is .Some(m) {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, m)
+    }
+    std.sys.in_dir(mut cmd, ctx.cwd)
+    let out = match verity.core.exec.capture(cmd) {
+        .Some(c) => c,
+        .None => fail TurnError.Failed { message: "failed to spawn pi" },
+    }
+    if !out.ok {
+        fail TurnError.Failed { message: "${bin} exited ${out.code}: ${trunc_tail(out.stderr, 500)}" }
+    }
+    TurnOutput { reply: strip_thinking(out.stdout.trim()) }
+}
+
+fn strip_thinking(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("<think>") {
+        let found = try t.find("</think>")
+        match found {
+            .Ok(idx) => {
+                let rest = t[idx + 8..].trim()
+                return owned(rest)
+            }
+            .Err(_) => {}
+        }
+    }
+    owned(t)
+}
+
+fn run_acp(mut sessions: verity.core.acp.Sessions, key: str, argv: Vec<str>, ctx: TurnContext, prompt: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> TurnOutput needs { std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { TurnError } {
+    let full = full_prompt(ctx, prompt)
+    let idle_ms: u64 = env_u64("VERITY_TURN_TIMEOUT", 900) * 1000
+    let mcp_json = mcp_array(ctx.mcp_servers)
+    let spec = verity.core.acp.PromptSpec {
+        key: owned(key),
+        argv: argv.clone(),
+        cwd: ctx.cwd.clone(),
+        fresh_text: full,
+        user_text: owned(prompt),
+        mcp_servers: mcp_json,
+        model: ctx.model.clone(),
+        idle_ms: idle_ms,
+        stream_mode: ctx.stream_mode.clone(),
+        chat_id: ctx.chat_id,
+        api_token: ctx.api_token.clone(),
+    }
+    match verity.core.acp.prompt_session(mut sessions, spec, cancel) {
+        .Some(result) => TurnOutput { reply: result.reply },
+        .None => fail TurnError.Failed { message: "acp turn failed (agent exited or went silent)" },
+    }
+}
+
+fn mcp_array(servers: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in servers {
+        out.push(s.clone())
+    }
+    out
+}
+
+pub fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => verity.core.timeutil.parse_num(v).map { move n => n.to_u64() } ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn run(mut sessions: verity.core.acp.Sessions, key: str, provider: Provider, ctx: TurnContext, prompt: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> TurnOutput needs { std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { TurnError } {
+    match provider {
+        .Echo => TurnOutput { reply: "*${ctx.bot_name}* heard: $prompt" },
+        .Pi { bin } => run_pi(bin, ctx, prompt)?,
+        .Acp { argv } => run_acp(mut sessions, key, argv, ctx, prompt, cancel)?,
+    }
+}
+
+/// Stable pool key for a bot's provider: one persistent session per
+/// `(provider spec, bot)` lane.
+pub fn session_key(spec: str, bot_name: str) -> str {
+    "$spec|$bot_name"
+}

@@ -1,0 +1,299 @@
+namespace verity.core.mtproto_tl_tests
+
+fn u32_at(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+fn i64_at(b: Vec<u8>, at: u64) -> i64 {
+    let lo = u32_at(b, at).to_u64()
+    let hi = u32_at(b, at + 4).to_u64()
+    (lo | (hi << 32)).to_i64()
+}
+
+fn sent_code_fixture() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x5e002502)
+    verity.core.mtproto.w_u32(mut b, 3)
+    verity.core.mtproto.w_u32(mut b, 0x3dbb5986)
+    verity.core.mtproto.w_i32(mut b, 5)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str("hash-abc"))
+    verity.core.mtproto.w_u32(mut b, 0x72a3158c)
+    verity.core.mtproto.w_i32(mut b, 60)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn authorization_fixture() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x2ea2c0d4)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_u32(mut b, 0xb1b8cc83)
+    verity.core.mtproto.w_u32(mut b, 0x0f)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_i64(mut b, 123)
+    verity.core.mtproto.w_i64(mut b, 456)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str("Ann"))
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str("Lee"))
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str("ann"))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn message_bytes(id: i32, from: i64, peer: i64, date: i32, out: bool, text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x7600b9d3)
+    let base: u32 = if out { 2 } else { 0 }
+    verity.core.mtproto.w_u32(mut b, base | 0x100)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_i32(mut b, id)
+    verity.core.mtproto.w_u32(mut b, 0x59511722)
+    verity.core.mtproto.w_i64(mut b, from)
+    verity.core.mtproto.w_u32(mut b, 0x59511722)
+    verity.core.mtproto.w_i64(mut b, peer)
+    verity.core.mtproto.w_i32(mut b, date)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(text))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn messages_fixture() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x1d73e7ea)
+    verity.core.mtproto.w_u32(mut b, 2)
+    verity.core.mtproto.w_raw(mut b, message_bytes(1001, 7, 42, 1700000000, true, "hello"))
+    verity.core.mtproto.w_raw(mut b, message_bytes(1002, 42, 7, 1700000001, false, "hi back"))
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_u32(mut b, 0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "sendCode builder layout" {
+    let b = verity.core.mtproto_tl.build_send_code("+15551234567".clone(), 12345, "abcdef".clone())
+    assert b.len() == 40
+    assert u32_at(b.clone(), 0) == 0xa677244f
+    assert b[4].to_u64() == 12
+    assert u32_at(b.clone(), 20) == 12345
+    assert u32_at(b.clone(), 32) == 0xad253d78
+    assert u32_at(b, 36) == 0
+}
+
+test "signIn builder layout" {
+    let b = verity.core.mtproto_tl.build_sign_in("+15551234567".clone(), "hash123".clone(), "12345".clone())
+    assert b.len() == 40
+    assert u32_at(b.clone(), 0) == 0x8d52a951
+    assert u32_at(b.clone(), 4) == 1
+    assert b[8].to_u64() == 12
+}
+
+test "small builders" {
+    let lo = verity.core.mtproto_tl.build_log_out()
+    assert lo.len() == 4
+    assert u32_at(lo, 0) == 0x3e72ba19
+
+    let gs = verity.core.mtproto_tl.build_get_self()
+    assert gs.len() == 4
+    assert u32_at(gs, 0) == 0x2d9d6ce6
+
+    let off = verity.core.mtproto_tl.build_update_status(true)
+    assert off.len() == 8
+    assert u32_at(off.clone(), 0) == 0x6628562c
+    assert u32_at(off, 4) == 0x997275b5
+
+    let on = verity.core.mtproto_tl.build_update_status(false)
+    assert u32_at(on, 4) == 0xbc799737
+
+    let rp = verity.core.mtproto_tl.build_recover_password("abc".clone())
+    assert rp.len() == 12
+    assert u32_at(rp.clone(), 0) == 0x37096c70
+    assert u32_at(rp, 4) == 0
+}
+
+test "message builders layout" {
+    let sm = verity.core.mtproto_tl.build_send_message(7, 99, "hi".clone(), 42)
+    assert sm.len() == 40
+    assert u32_at(sm.clone(), 0) == 0xfef48f62
+    assert u32_at(sm.clone(), 4) == 0
+    assert u32_at(sm.clone(), 8) == 0xdde8a54c
+    assert i64_at(sm.clone(), 12) == 7
+    assert i64_at(sm.clone(), 20) == 99
+    assert sm[28].to_u64() == 2
+    assert i64_at(sm, 32) == 42
+
+    let st = verity.core.mtproto_tl.build_set_typing(7, 99)
+    assert st.len() == 32
+    assert u32_at(st.clone(), 0) == 0x58943ee2
+    assert u32_at(st.clone(), 4) == 0
+    assert u32_at(st.clone(), 8) == 0xdde8a54c
+    assert u32_at(st, 28) == 0x16bf744e
+
+    let gh = verity.core.mtproto_tl.build_get_history(7, 99, 10, 20, 30, 50, 100, 5, 77)
+    assert gh.len() == 56
+    assert u32_at(gh.clone(), 0) == 0x4423e6c5
+    assert u32_at(gh.clone(), 4) == 0xdde8a54c
+    assert u32_at(gh.clone(), 24) == 10
+    assert u32_at(gh.clone(), 28) == 20
+    assert u32_at(gh.clone(), 32) == 30
+    assert u32_at(gh.clone(), 36) == 50
+    assert u32_at(gh.clone(), 40) == 100
+    assert u32_at(gh.clone(), 44) == 5
+    assert i64_at(gh, 48) == 77
+}
+
+test "sentCode parser" {
+    let sc = verity.core.mtproto_tl.parse_sent_code(sent_code_fixture())
+    assert sc.ok
+    assert sc.code_type == "app"
+    assert sc.code_length == 5
+    assert sc.phone_code_hash == "hash-abc"
+    assert sc.next_type == "sms"
+    assert sc.timeout == 60
+}
+
+test "authorization parser" {
+    let au = verity.core.mtproto_tl.parse_authorization(authorization_fixture())
+    assert au.ok
+    assert au.user_id == 123
+    assert au.access_hash == 456
+    assert au.first_name == "Ann"
+    assert au.username == "ann"
+}
+
+test "history messages parser" {
+    let ms = verity.core.mtproto_tl.parse_history(messages_fixture())
+    assert ms.len() == 2
+    assert ms[0].id == 1001
+    assert ms[0].peer_id == 42
+    assert ms[0].from_id == 7
+    assert ms[0].date == 1700000000
+    assert ms[0].text == "hello"
+    assert ms[0].out
+    assert ms[1].id == 1002
+    assert ms[1].peer_id == 7
+    assert ms[1].from_id == 42
+    assert ms[1].text == "hi back"
+    assert !ms[1].out
+}
+
+test "messagesSlice and channelMessages parsers" {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x5f206716)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_i32(mut b, 25)
+    verity.core.mtproto.w_u32(mut b, 1)
+    verity.core.mtproto.w_raw(mut b, message_bytes(55, 1, 2, 1700000100, false, "slice"))
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_u32(mut b, 0)
+    let sl = verity.core.mtproto_tl.parse_history(std.bytes.Bytes.into_vec(move b))
+    assert sl.len() == 1
+    assert sl[0].id == 55
+    assert sl[0].text == "slice"
+
+    let c = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut c, 0xc776ba4e)
+    verity.core.mtproto.w_u32(mut c, 0)
+    verity.core.mtproto.w_i32(mut c, 1)
+    verity.core.mtproto.w_i32(mut c, 1)
+    verity.core.mtproto.w_u32(mut c, 1)
+    verity.core.mtproto.w_raw(mut c, message_bytes(66, 3, 4, 1700000200, true, "chan"))
+    verity.core.mtproto.w_u32(mut c, 0)
+    verity.core.mtproto.w_u32(mut c, 0)
+    verity.core.mtproto.w_u32(mut c, 0)
+    let ch = verity.core.mtproto_tl.parse_history(std.bytes.Bytes.into_vec(move c))
+    assert ch.len() == 1
+    assert ch[0].id == 66
+    assert ch[0].text == "chan"
+    assert ch[0].out
+}
+
+test "message parser skips reply header" {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x1d73e7ea)
+    verity.core.mtproto.w_u32(mut b, 1)
+    verity.core.mtproto.w_u32(mut b, 0x7600b9d3)
+    verity.core.mtproto.w_u32(mut b, 8 | 0x100)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_i32(mut b, 2001)
+    verity.core.mtproto.w_u32(mut b, 0x59511722)
+    verity.core.mtproto.w_i64(mut b, 9)
+    verity.core.mtproto.w_u32(mut b, 0x59511722)
+    verity.core.mtproto.w_i64(mut b, 42)
+    verity.core.mtproto.w_u32(mut b, 0xddb5ab75)
+    verity.core.mtproto.w_u32(mut b, 16)
+    verity.core.mtproto.w_i32(mut b, 1999)
+    verity.core.mtproto.w_i32(mut b, 1700000300)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str("reply"))
+    let ms = verity.core.mtproto_tl.parse_history(std.bytes.Bytes.into_vec(move b))
+    assert ms.len() == 1
+    assert ms[0].id == 2001
+    assert ms[0].text == "reply"
+}
+
+test "parsers tolerate unknown and truncated input" {
+    let sc = verity.core.mtproto_tl.parse_sent_code(Vec.new<u8>())
+    assert !sc.ok
+    let au = verity.core.mtproto_tl.parse_authorization(Vec.new<u8>())
+    assert !au.ok
+    let hist = verity.core.mtproto_tl.parse_history(Vec.new<u8>())
+    assert hist.len() == 0
+
+    let junk = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut junk, 0xdeadbeef)
+    let hist2 = verity.core.mtproto_tl.parse_history(std.bytes.Bytes.into_vec(move junk))
+    assert hist2.len() == 0
+
+    let trunc = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut trunc, 0x1d73e7ea)
+    verity.core.mtproto.w_u32(mut trunc, 3)
+    verity.core.mtproto.w_u32(mut trunc, 0x7600b9d3)
+    let hist3 = verity.core.mtproto_tl.parse_history(std.bytes.Bytes.into_vec(move trunc))
+    assert hist3.len() <= 3
+
+    let u = verity.core.mtproto_tl.parse_user(Vec.new<u8>())
+    assert u.id == 0
+    assert u.first_name == ""
+}
+
+fn resolved_peer_user(id: i64, access_hash: i64, first_name: str, username: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xb1b8cc83)
+    verity.core.mtproto.w_u32(mut b, 0x0b)
+    verity.core.mtproto.w_u32(mut b, 0)
+    verity.core.mtproto.w_i64(mut b, id)
+    verity.core.mtproto.w_i64(mut b, access_hash)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(first_name))
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(username))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn resolved_peer_fixture() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x7f077ad9)
+    verity.core.mtproto.w_u32(mut b, 0x59511722)
+    verity.core.mtproto.w_i64(mut b, 4242)
+    verity.core.mtproto.w_u32(mut b, 1)
+    verity.core.mtproto.w_u32(mut b, 0x29562865)
+    verity.core.mtproto.w_i64(mut b, 77)
+    verity.core.mtproto.w_u32(mut b, 2)
+    verity.core.mtproto.w_raw(mut b, resolved_peer_user(111, 222, "Other", "other"))
+    verity.core.mtproto.w_raw(mut b, resolved_peer_user(4242, 789, "Bot", "bot"))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "resolveUsername builder layout" {
+    let b = verity.core.mtproto_tl.build_resolve_username("botfather".clone())
+    assert b.len() == 20
+    assert u32_at(b.clone(), 0) == 0x725afbbc
+    assert u32_at(b.clone(), 4) == 0
+    assert b[8].to_u64() == 9
+}
+
+test "resolvedPeer parser" {
+    let p = verity.core.mtproto_tl.parse_resolved_peer(resolved_peer_fixture())
+    match p {
+        .Some(peer) => {
+            assert peer.user_id == 4242
+            assert peer.access_hash == 789
+        }
+        .None => assert false,
+    }
+    assert verity.core.mtproto_tl.parse_resolved_peer(Vec.new<u8>()).is_none()
+}

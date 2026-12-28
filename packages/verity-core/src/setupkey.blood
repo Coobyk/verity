@@ -1,0 +1,163 @@
+namespace verity.core.setupkey
+
+// `vsk1.` setup keys: one short string carrying everything a fresh machine
+// needs to pull the whole install back down — the bot token that can fetch
+// the archive, the archive's file_id, and its AES password.
+
+const PREFIX: str = "vsk1."
+
+@derive(std.Json, std.Eq)
+struct Key {
+    t: str = ""
+    f: str = ""
+    p: str = ""
+}
+
+@derive(std.Json)
+struct KeyEnvelope {
+    ok: bool = false
+    result: Option<KeyResult> = Option.None
+    error_code: Option<i64> = Option.None
+    description: Option<str> = Option.None
+}
+
+@derive(std.Json)
+struct KeyResult {
+    document: Option<KeyDocument> = Option.None
+}
+
+@derive(std.Json)
+struct KeyDocument {
+    file_id: str = ""
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn url_b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+fn new_password() -> str needs { std.sys.Process, std.sys.Clock } {
+    // 192 bits from /dev/urandom, base64url'd without padding.
+    match verity.core.exec.capture_cmd("sh", ["-c", "head -c 24 /dev/urandom | base64 | tr '+/' '-_' | tr -d '='"].to_vec()) {
+        .Some(c) => {
+            let p = c.stdout.trim().clone()
+            if p.len() > 0 { p } else { "${std.time.wall_ns()}".clone() }
+        }
+        .None => "${std.time.wall_ns()}".clone(),
+    }
+}
+
+/// Post the archive to the API and return its file_id from the response.
+fn upload_setup_archive(api: verity.core.botapi.BotApi, owner: i64, token: str, password: str) -> Option<(str, str)> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let home = verity.core.config.home()
+    let dir = verity.core.config.backup_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; () } catch { _ => () }
+    let archive = "${dir}/verity-setup-${std.time.wall_ns()}.7z"
+    let args = Vec.new<str>()
+    args.push("a")
+    args.push("-bd")
+    args.push("-y")
+    args.push("-p$password")
+    args.push("-mhe=on")
+    args.push(archive.clone())
+    args.push(home.clone())
+    args.push("-xr!target")
+    args.push("-xr!backups")
+    args.push("-xr!*.part")
+    args.push("-xr!state.sqlite-wal")
+    args.push("-xr!state.sqlite-shm")
+    let made = match verity.core.exec.capture_cmd("7z", args) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+    if !made { return Option.None }
+    let data = match try std.sys.Fs.read(archive.clone()) {
+        .Ok(d) => d,
+        .Err(_) => return Option.None,
+    }
+    let filename = "verity-setup.7z"
+    let sent = try verity.core.botapi.send_document_bytes(api, owner, filename, data, Option.Some("verity setup archive"))
+    match sent {
+        .Ok(m) => {
+            match m.document {
+                .Some(d) => {
+                    if d.file_id.len() > 0 { Option.Some((d.file_id, archive)) } else { Option.None }
+                }
+                .None => Option.None,
+            }
+        }
+        .Err(_) => Option.None,
+    }
+}
+
+/// Pack an encrypted setup archive, upload it to `owner`'s DM, and return the
+/// `vsk1.` key that unlocks it.
+pub fn issue(api: verity.core.botapi.BotApi, token: str, owner: i64) -> Option<str> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let password = new_password()
+    match upload_setup_archive(api, owner, token.clone(), password.clone()) {
+        .Some(pair) => {
+            let file_id = pair.0
+            let key = Key { t: owned(token), f: file_id, p: password }
+            let json = std.json.encode(key)
+            let encoded = url_b64(std.bytes.of_str(json).view_of())
+            Option.Some("${PREFIX}$encoded")
+        }
+        .None => Option.None,
+    }
+}
+
+fn decode_key(key: str) -> Option<Key> {
+    let t = key.trim()
+    if !t.starts_with(PREFIX) { return Option.None }
+    let body = t[PREFIX.len()..t.len()]
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(body).view_of(), std.enc.Base64.UrlNoPad)? } catch { _ => return Option.None }
+    let text = match try std.text.from_utf8(bytes) {
+        .Ok(s) => owned(s),
+        .Err(_) => return Option.None,
+    }
+    match try std.json.decode<Key>(text) {
+        .Ok(k) => Option.Some(k),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Apply a `vsk1.` key: download the archive it points at and unpack it into
+/// the verity home. Needs nothing else on the machine.
+pub fn apply(key: str) -> Option<bool> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Client } {
+    let k = match decode_key(key) {
+        .Some(k) => k,
+        .None => return Option.None,
+    }
+    let api = verity.core.botapi.api_for(k.t.clone())
+    let file = match try verity.core.botapi.get_file(api, k.f.clone()) {
+        .Ok(f) => f,
+        .Err(_) => return Option.None,
+    }
+    let path = file.file_path ?? return Option.None
+    let bytes = match try verity.core.botapi.download_file(api, path) {
+        .Ok(b) => b,
+        .Err(_) => return Option.None,
+    }
+    let tmp = "/tmp/verity-setup-${std.time.wall_ns()}.7z"
+    let wrote = try { std.sys.Fs.write(tmp.clone(), bytes)?; true } catch { _ => false }
+    if !wrote { return Option.None }
+    let home = verity.core.config.home()
+    let _ = try { std.sys.Fs.make_dir_all(home.clone())?; () } catch { _ => () }
+    let args = Vec.new<str>()
+    args.push("x")
+    args.push("-y")
+    args.push("-p${k.p}")
+    args.push("-o${home}")
+    args.push(tmp.clone())
+    let extracted = match verity.core.exec.capture_cmd("7z", args) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+    verity.core.exec.remove_file(tmp)
+    Option.Some(extracted)
+}

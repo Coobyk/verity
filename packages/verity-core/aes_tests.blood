@@ -1,0 +1,54 @@
+namespace verity.core.aes_tests
+
+fn hexbytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let hi = hexval(s.byte(i))
+        let lo = hexval(s.byte(i + 1))
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+fn hexval(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_u64() }
+    0
+}
+
+fn tohex(bytes: Vec<u8>) -> str {
+    let out = "".clone()
+    for b in bytes {
+        let hi = b.to_u64() / 16
+        let lo = b.to_u64() % 16
+        out.push(digit(hi))
+        out.push(digit(lo))
+    }
+    out
+}
+
+fn digit(v: u64) -> str {
+    if v < 10 { std.text.from_scalar((48 + v).to_u32()) } else { std.text.from_scalar((87 + v).to_u32()) }
+}
+
+test "aes256 fips-197 block" {
+    let key = hexbytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let pt = hexbytes("00112233445566778899aabbccddeeff")
+    let sched = verity.core.aes.expand_key(key.clone())
+    let ct = verity.core.aes.encrypt_block(sched, pt.clone())
+    assert tohex(ct.clone()) == "8ea2b7ca516745bfeafc49904b496089"
+    let back = verity.core.aes.decrypt_block(sched, ct)
+    assert tohex(back) == "00112233445566778899aabbccddeeff"
+}
+
+test "aes256 ige round trip" {
+    let key = hexbytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let iv = hexbytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let data = hexbytes("00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f")
+    let enc = verity.core.aes.ige_encrypt(data.clone(), key, iv)
+    let dec = verity.core.aes.ige_decrypt(enc, key, iv)
+    assert tohex(dec) == tohex(data)
+}

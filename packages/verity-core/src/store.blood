@@ -1,0 +1,275 @@
+namespace verity.core.store
+
+@derive(std.Json, std.Eq)
+pub struct Bot {
+    pub name: str,
+    pub token: str,
+    pub username: Option<str> = .None,
+    pub instructions: str = "",
+    pub provider: str = "acp:agentastic acp",
+    pub model: Option<str> = .None,
+    pub greeting: Option<str> = .None,
+}
+
+@derive(sql.Row)
+struct BotRow {
+    name: str,
+    token: str,
+    username: Option<str>,
+    instructions: str,
+    provider: str,
+    model: Option<str>,
+    greeting: Option<str>,
+}
+
+@derive(sql.Row)
+struct MemoryRow {
+    key: str,
+    value: str,
+}
+
+@derive(sql.Row)
+struct KvRow {
+    key: str,
+    value: str,
+}
+
+@derive(sql.Row)
+struct CountRow {
+    n: i64,
+}
+
+@derive(sql.Row)
+struct ReminderRow {
+    id: i64,
+    bot: str,
+    chat_id: i64,
+    text: str,
+    fire_at: i64,
+    recurrence: Option<str>,
+    created_at: i64,
+    active: i64,
+}
+
+fn opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s.clone()),
+        .None => sql.null(),
+    }
+}
+
+fn opt_int(v: Option<i64>) -> sql.Val {
+    match v {
+        .Some(i) => sql.int(i),
+        .None => sql.null(),
+    }
+}
+
+pub fn init() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+        PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS bots (
+            name         TEXT PRIMARY KEY,
+            token        TEXT NOT NULL,
+            username     TEXT,
+            instructions TEXT NOT NULL DEFAULT '',
+            provider     TEXT NOT NULL DEFAULT 'acp:agentastic acp',
+            model        TEXT,
+            greeting     TEXT,
+            created_at   INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+        );
+        CREATE TABLE IF NOT EXISTS memory (
+            bot     TEXT NOT NULL,
+            key     TEXT NOT NULL,
+            value   TEXT NOT NULL,
+            updated INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),
+            PRIMARY KEY (bot, key)
+        );
+        CREATE TABLE IF NOT EXISTS kv (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reminders (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot        TEXT NOT NULL,
+            chat_id    INTEGER NOT NULL,
+            text       TEXT NOT NULL,
+            fire_at    INTEGER NOT NULL,
+            recur      TEXT,
+            created_at INTEGER NOT NULL,
+            active     INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS reminders_due_idx ON reminders (active, fire_at);
+    ")?
+}
+
+pub fn add_bot(bot: Bot) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO bots (name, token, username, instructions, provider, model, greeting, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))",
+        [
+            sql.text(bot.name.clone()),
+            sql.text(bot.token.clone()),
+            opt_text(bot.username.clone()),
+            sql.text(bot.instructions.clone()),
+            sql.text(bot.provider.clone()),
+            opt_text(bot.model.clone()),
+            opt_text(bot.greeting.clone()),
+        ],
+    )?
+}
+
+fn row_to_bot(move row: BotRow) -> Bot {
+    Bot {
+        name: row.name,
+        token: row.token,
+        username: row.username,
+        instructions: row.instructions,
+        provider: row.provider,
+        model: row.model,
+        greeting: row.greeting,
+    }
+}
+
+pub fn get_bot(name: str) -> Option<Bot> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<BotRow>(
+        "SELECT name, token, username, instructions, provider, model, greeting
+         FROM bots WHERE name = ?",
+        [sql.text(name)],
+    )?
+    if rows.len() == 0 { return .None }
+    let row = try { rows.get(0)? } catch { _ => return .None }
+    Option.Some(row_to_bot(row))
+}
+
+pub fn list_bots() -> Vec<Bot> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<BotRow>(
+        "SELECT name, token, username, instructions, provider, model, greeting
+         FROM bots ORDER BY name",
+        [],
+    )?
+    let out = Vec.new<Bot>()
+    for row in move rows {
+        out.push(row_to_bot(move row))
+    }
+    out
+}
+
+pub fn primary_bot() -> Option<Bot> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<BotRow>(
+        "SELECT name, token, username, instructions, provider, model, greeting
+         FROM bots ORDER BY rowid LIMIT 1",
+        [],
+    )?
+    if rows.len() == 0 { return .None }
+    let row = try { rows.get(0)? } catch { _ => return .None }
+    Option.Some(row_to_bot(row))
+}
+
+pub fn set_bot_username(name: str, username: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE bots SET username = ? WHERE name = ?", [opt_text(username), sql.text(name)])?
+}
+
+pub fn remove_bot(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql.scalar<i64>("SELECT COUNT(*) FROM bots WHERE name = ?", [sql.text(name)])?
+    if n == 0 { return false }
+    let _ = sql.exec("DELETE FROM bots WHERE name = ?", [sql.text(name)])?
+    true
+}
+
+pub fn rename_bot(name: str, new_name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql.scalar<i64>("SELECT COUNT(*) FROM bots WHERE name = ?", [sql.text(name)])?
+    if n == 0 { return false }
+    let existing = sql.scalar<i64>("SELECT COUNT(*) FROM bots WHERE name = ?", [sql.text(new_name)])?
+    if existing > 0 { return false }
+    let conflicts = sql.scalar<i64>(
+        "SELECT COUNT(*) FROM memory a JOIN memory b ON a.key = b.key
+         WHERE a.bot = ? AND b.bot = ?",
+        [sql.text(name), sql.text(new_name)],
+    )?
+    if conflicts > 0 { return false }
+    let changed = sql.exec(
+        "UPDATE bots SET name = ? WHERE name = ?",
+        [sql.text(new_name), sql.text(name)],
+    )?
+    if changed == 0 { return false }
+    let _ = sql.exec(
+        "UPDATE memory SET bot = ? WHERE bot = ?",
+        [sql.text(new_name), sql.text(name)],
+    )?
+    true
+}
+
+pub fn wipe_transient() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DELETE FROM memory; DELETE FROM kv;")?
+}
+
+pub fn clear_memory(bot: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM memory WHERE bot = ?", [sql.text(bot)])?
+}
+
+pub fn remember(bot: str, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO memory (bot, key, value, updated)
+         VALUES (?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+         ON CONFLICT (bot, key) DO UPDATE SET value = excluded.value, updated = excluded.updated",
+        [sql.text(bot), sql.text(key), sql.text(value)],
+    )?
+}
+
+pub fn recall(bot: str) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<MemoryRow>(
+        "SELECT key, value FROM memory WHERE bot = ? ORDER BY key",
+        [sql.text(bot)],
+    )?
+    let out = Vec.new<(str, str)>()
+    for row in move rows {
+        out.push((row.key, row.value))
+    }
+    out
+}
+
+pub fn kv_set(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", [sql.text(key), sql.text(value)])?
+}
+
+pub fn kv_get(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<KvRow>("SELECT key, value FROM kv WHERE key = ?", [sql.text(key)])?
+    if rows.len() == 0 { return .None }
+    let row = try { rows.get(0)? } catch { _ => return .None }
+    Option.Some(row.value)
+}
+
+pub fn kv_del(key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM kv WHERE key = ?", [sql.text(key)])?
+}
+
+pub fn kv_prefix(prefix: str) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<KvRow>(
+        "SELECT key, value FROM kv WHERE substr(CAST(key AS BLOB), 1, ?) = CAST(? AS BLOB)",
+        [sql.int(prefix.len().to_i64()), sql.text(prefix)],
+    )?
+    let out = Vec.new<(str, str)>()
+    for row in move rows {
+        out.push((row.key, row.value))
+    }
+    out
+}
+
+pub fn kv_del_prefix(prefix: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "DELETE FROM kv WHERE substr(CAST(key AS BLOB), 1, ?) = CAST(? AS BLOB)",
+        [sql.int(prefix.len().to_i64()), sql.text(prefix)],
+    )?
+}
+
+pub fn vacuum_into(path: str) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let _ = try { std.sys.Fs.write(path, [])?; () } catch { _ => () }
+    let escaped = path.replace("'", "''")
+    sql.exec_script("VACUUM INTO '$escaped'")?
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}

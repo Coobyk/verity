@@ -1,0 +1,677 @@
+namespace verity.cli
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn read_line() -> str needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let running = true
+    while running {
+        let chunk = std.bytes.Bytes.with_capacity(1)
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut chunk, 1)? } catch { _ => 0 }
+        if n == 0 {
+            running = false
+        } else {
+            let v = std.bytes.Bytes.into_vec(move chunk)
+            if v.len() > 0 {
+                let c = v[0]
+                if c == 10 || c == 13 {
+                    running = false
+                } else {
+                    line.push_byte(c)
+                }
+            }
+        }
+    }
+    line.to_str() ?? ""
+}
+
+fn usage() needs { std.sys.Stdio } {
+    out("verity — named AI teammates in Telegram DMs (Blood rewrite)\n\n")
+    out("Commands:\n")
+    out("  setup                                  first-run checklist\n")
+    out("  settings [key value]                   view or change settings\n")
+    out("  config [--api-id N] [--api-hash H] [--api-token T] [--api-bind A]\n")
+    out("  login [--phone NUM] [--code CODE]      log in the user-side MTProto session\n")
+    out("  bot list | new NAME TOKEN [PROVIDER] [INSTRUCTIONS] | newbot NAME USERNAME | remove NAME | rename OLD NEW\n")
+    out("  say BOT TEXT                           send a prompt as the owner\n")
+    out("  send BOT TEXT                          post in the owner DM as the bot\n")
+    out("  history BOT [--limit N]                recent Markdown history\n")
+    out("  clear BOT | clear-chat BOT             wipe memory\n")
+    out("  reset                                  remove every teammate and wipe memory\n")
+    out("  backup                                 archive home and upload to the owner\n")
+    out("  serve [--echo] [--no-context]          run the bridge\n")
+    out("  supervise [--self-update]              run serve under the supervisor\n")
+    out("  web [--bind ADDR] [--no-tailscale]     browser surface via tailscale serve\n")
+    out("  death-watch                            DM new death reports to the owner\n")
+    out("  getsetupkey                            print a vsk1. key that restores this install\n")
+    out("  status                                 print roster and bridge state\n")
+    out("  version | --version | -V                 print the CLI version\n")
+}
+
+fn arg_flag(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if (args.get_view(i) ?? "") == name {
+            return match args.get_view(i + 1) { .Some(v) => Option.Some(owned(v)), .None => Option.None }
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+fn positional(args: Vec<str>, index: u64) -> Option<str> {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_view(i) ?? ""
+        if !a.starts_with("-") {
+            if count == index { return Option.Some(owned(a)) }
+            count = count + 1
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn print_settings() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let cfg = verity.core.config.Config.load()
+    for line in cfg.render_settings() {
+        out("$line\n")
+    }
+}
+
+fn cmd_settings(args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let key = positional(args.clone(), 0)
+    if key is .None {
+        print_settings()
+        return
+    }
+    let value = positional(args, 1)
+    let cfg = verity.core.config.Config.load()
+    match cfg.with_set(key ?? "", value) {
+        .Some(next) => {
+            if next.save() {
+                out("saved\n")
+            } else {
+                err("save failed")
+            }
+        }
+        .None => err("unknown setting"),
+    }
+}
+
+fn cmd_config(args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg = verity.core.config.Config.load()
+    let next = cfg
+    let any = false
+    if arg_flag(args.clone(), "--api-id") is .Some(v) {
+        next = next.with_set("api_id".clone(), Option.Some(v)) ?? next
+        any = true
+    }
+    if arg_flag(args.clone(), "--api-hash") is .Some(v) {
+        next = next.with_set("api_hash".clone(), Option.Some(v)) ?? next
+        any = true
+    }
+    if arg_flag(args.clone(), "--api-token") is .Some(v) {
+        next = next.with_set("api_token".clone(), Option.Some(v)) ?? next
+        any = true
+    }
+    if arg_flag(args.clone(), "--api-bind") is .Some(v) {
+        next = next.with_set("api_bind".clone(), Option.Some(v)) ?? next
+        any = true
+    }
+    if arg_flag(args, "--pi-bin") is .Some(v) {
+        next = next.with_set("pi_bin".clone(), Option.Some(v)) ?? next
+        any = true
+    }
+    if any {
+        if next.save() { out("config saved\n") } else { err("save failed") }
+    } else {
+        out("${next.toml()}")
+    }
+}
+
+fn cmd_bot_list() needs { sql.Db, std.sys.Stdio } {
+    let bots = match try verity.core.store.list_bots() {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    if bots.len() == 0 {
+        out("no bots registered\n")
+        return
+    }
+    for b in bots {
+        let user = match b.username { .Some(u) => u, .None => "-" }
+        out("${b.name}\t@${user}\t${b.provider}\n")
+    }
+}
+
+fn cmd_bot_new(args: Vec<str>) needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let name = owned(positional(args.clone(), 1) ?? "")
+    let token = owned(positional(args.clone(), 2) ?? "")
+    let provider = owned(positional(args.clone(), 3) ?? "acp:agentastic acp")
+    let instructions = owned(positional(args, 4) ?? "")
+    let api = verity.core.botapi.api_for(token.clone())
+    let username: Option<str> = match try verity.core.botapi.get_me(api) {
+        .Ok(me) => me.username,
+        .Err(_) => {
+            err("invalid bot token")
+            return
+        }
+    }
+    let bot = verity.core.store.Bot {
+        name: name.clone(),
+        token: token.clone(),
+        username,
+        instructions,
+        provider,
+        model: Option.None,
+        greeting: Option.None,
+    }
+    match try verity.core.store.add_bot(bot) {
+        .Ok(_) => out("registered $name\n"),
+        .Err(_) => err("could not register (duplicate name?)"),
+    }
+}
+
+
+fn cmd_bot_newbot(args: Vec<str>) needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let name = owned(positional(args.clone(), 1) ?? "")
+    let username = owned(positional(args.clone(), 2) ?? "")
+    let provider = owned(positional(args.clone(), 3) ?? "acp:agentastic acp")
+    if name.len() == 0 || username.len() == 0 {
+        err("usage: verity bot newbot NAME USERNAME [PROVIDER]")
+        return
+    }
+    let cfg = verity.core.config.Config.load()
+    let aid = cfg.api_id ?? 0
+    let path = verity.core.config.session_path()
+    let c = match verity.core.mtproto_client.open(path.clone(), aid.to_i32()) {
+        .Some(c) => c,
+        .None => {
+            err("could not open MTProto session — run verity login")
+            return
+        }
+    }
+    if !verity.core.mtproto_client.is_authorized(mut c) {
+        err("not logged in — run verity login")
+        verity.core.mtproto_client.close(move c)
+        return
+    }
+    let tok = verity.core.botfather.create_bot(mut c, name.clone(), username.clone()) ?? {
+        err("botfather did not return a token")
+        verity.core.mtproto_client.close(move c)
+        return
+    }
+    verity.core.mtproto_client.close(move c)
+    let tok_str = owned(tok)
+    let api = verity.core.botapi.api_for(tok_str.clone())
+    let uname: Option<str> = match try verity.core.botapi.get_me(api) {
+        .Ok(me) => me.username,
+        .Err(_) => Option.Some(username.clone()),
+    }
+    let bot = verity.core.store.Bot {
+        name: name.clone(),
+        token: tok_str,
+        username: uname,
+        instructions: owned(""),
+        provider: provider,
+        model: Option.None,
+        greeting: Option.None,
+    }
+    match try verity.core.store.add_bot(bot) {
+        .Ok(_) => out("created and registered $name\n"),
+        .Err(_) => err("created but could not register (duplicate name?)"),
+    }
+}
+
+fn cmd_bot_remove(args: Vec<str>) needs { sql.Db, std.sys.Stdio } {
+    let name = positional(args, 1) ?? return
+    match try verity.core.store.remove_bot(name.clone()) {
+        .Ok(true) => out("removed $name\n"),
+        .Ok(false) => err("no such bot"),
+        .Err(_) => err("database error"),
+    }
+}
+
+fn cmd_bot_rename(args: Vec<str>) needs { sql.Db, std.sys.Stdio } {
+    let old = positional(args.clone(), 1) ?? return
+    let new = positional(args, 2) ?? return
+    match try verity.core.store.rename_bot(old, new) {
+        .Ok(true) => out("renamed\n"),
+        .Ok(false) => err("no such bot"),
+        .Err(_) => err("rename failed"),
+    }
+}
+
+fn cmd_login(args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    let cfg = verity.core.config.Config.load()
+    let creds = match cfg.api_credentials() {
+        .Some(v) => v,
+        .None => {
+            err("set api_id/api_hash first")
+            return
+        }
+    }
+    let phone = match arg_flag(args.clone(), "--phone") {
+        .Some(p) => p,
+        .None => {
+            out("phone: ")
+            read_line()
+        }
+    }
+    if phone.trim().len() == 0 {
+        err("phone number required")
+        return
+    }
+    let path = verity.core.config.session_path()
+    let c = match verity.core.mtproto_client.open(path.clone(), creds.0.to_i32()) {
+        .Some(c) => c,
+        .None => {
+            err("could not open MTProto session")
+            return
+        }
+    }
+    let ch = verity.core.mtproto_client.send_code(mut c, phone.clone(), creds.0.to_i32(), creds.1.clone())
+    if !ch.ok {
+        err("send_code failed")
+        verity.core.mtproto_client.close(move c)
+        return
+    }
+    out("code sent\n")
+    let code = match arg_flag(args, "--code") {
+        .Some(v) => v,
+        .None => {
+            out("code: ")
+            read_line()
+        }
+    }
+    let signed = verity.core.mtproto_client.sign_in(mut c, phone.clone(), ch.phone_code_hash.clone(), code.trim())
+    if signed.ok {
+        if verity.core.mtproto_client.save_session(path.clone(), c.session.clone()) {
+            out("logged in as ${signed.first_name}\n")
+        } else {
+            err("logged in but could not save session")
+        }
+    } else {
+        out("password (2FA, blank if none): ")
+        let pw = read_line()
+        verity.core.mtproto_client.close(move c)
+        if pw.trim().len() == 0 {
+            err("login failed")
+            return
+        }
+        let c2 = match verity.core.mtproto_client.open(path.clone(), creds.0.to_i32()) {
+            .Some(c2) => c2,
+            .None => {
+                err("could not reopen MTProto session")
+                return
+            }
+        }
+        if verity.core.mtproto_client.check_password(mut c2, pw.trim()) {
+            if verity.core.mtproto_client.save_session(path.clone(), c2.session.clone()) {
+                out("logged in\n")
+            } else {
+                err("logged in but could not save session")
+            }
+        } else {
+            err("login failed")
+        }
+        verity.core.mtproto_client.close(move c2)
+        return
+    }
+    verity.core.mtproto_client.close(move c)
+}
+
+fn without_at(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("@") {
+        let b = std.bytes.Bytes.new()
+        let i: u64 = 1
+        while i < t.len() {
+            b.push_byte(t.byte(i))
+            i = i + 1
+        }
+        b.to_str() ?? ""
+    } else {
+        owned(t)
+    }
+}
+
+fn token_user_id(token: str) -> i64 {
+    let end: u64 = try { token.find(":")? } catch { _ => token.len() }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < end {
+        b.push_byte(token.byte(i))
+        i = i + 1
+    }
+    let s = b.to_str() ?? ""
+    let parsed: Option<i64> = try { let v = std.num.parse_i64(s.trim())?; Option.Some(v) } catch { _ => .None }
+    match parsed {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn cmd_say(args: Vec<str>) needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Net } {
+    let name = positional(args.clone(), 0) ?? return
+    let text = positional(args, 1) ?? return
+    let bot = match try verity.core.store.get_bot(name) {
+        .Ok(.Some(b)) => b,
+        _ => {
+            err("no such bot")
+            return
+        }
+    }
+    let path = verity.core.config.session_path()
+    let session = match verity.core.mtproto_client.load_session(path.clone()) {
+        .Some(s) => s,
+        .None => {
+            err("not logged in — run verity login")
+            return
+        }
+    }
+    if session.auth_key.len() != 256 {
+        err("not logged in — run verity login")
+        return
+    }
+    let aid = verity.core.config.Config.load().api_id ?? 0
+    let c = match verity.core.mtproto_client.open(path.clone(), aid.to_i32()) {
+        .Some(c) => c,
+        .None => {
+            err("could not open MTProto session")
+            return
+        }
+    }
+    if !verity.core.mtproto_client.is_authorized(mut c) {
+        verity.core.mtproto_client.close(move c)
+        err("not logged in — run verity login")
+        return
+    }
+    let peer_user: i64 = 0
+    let peer_hash: i64 = 0
+    let have_peer = false
+    let uname = match bot.username {
+        .Some(u) => without_at(u),
+        .None => "".clone(),
+    }
+    if uname.len() > 0 {
+        match verity.core.mtproto_client.resolve_username(mut c, uname) {
+            .Some(p) => {
+                peer_user = p.user_id
+                peer_hash = p.access_hash
+                have_peer = true
+            }
+            .None => {}
+        }
+    } else {
+        let uid = token_user_id(bot.token)
+        if uid != 0 {
+            peer_user = uid
+            have_peer = true
+        }
+    }
+    if !have_peer {
+        verity.core.mtproto_client.close(move c)
+        err("could not resolve bot peer")
+        return
+    }
+    let ok = verity.core.mtproto_client.send_message(mut c, peer_user, peer_hash, text)
+    verity.core.mtproto_client.close(move c)
+    if ok {
+        out("sent\n")
+    } else {
+        err("send failed")
+    }
+}
+
+fn cmd_send(args: Vec<str>) needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let name = positional(args.clone(), 0) ?? return
+    let text = positional(args, 1) ?? return
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id ?? 0
+    if owner == 0 { err("owner_id is not configured"); return }
+    let bot = match try verity.core.store.get_bot(name) {
+        .Ok(.Some(b)) => b,
+        _ => { err("no such bot"); return }
+    }
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    let sent = try verity.core.botapi.send_message(api, owner, text, Option.None)
+    match sent {
+        .Ok(_) => out("sent\n"),
+        .Err(_) => err("send failed"),
+    }
+}
+
+fn cmd_death_watch() needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cfg = verity.core.config.Config.load()
+    let bot = match verity.core.deathwatch.report_bot() {
+        .Some(b) => b,
+        .None => {
+            err("no bot registered for death reports")
+            return
+        }
+    }
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    out("watching ${verity.core.config.home()}/deaths for reports\n")
+    verity.core.deathwatch.watch(api, cfg.owner_id)
+}
+
+fn cmd_getsetupkey() needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id ?? 0
+    if owner == 0 {
+        err("owner_id is not configured")
+        return
+    }
+    let bot = match try verity.core.store.primary_bot() {
+        .Ok(.Some(b)) => b,
+        _ => {
+            err("no bot registered")
+            return
+        }
+    }
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    match verity.core.setupkey.issue(api, bot.token.clone(), owner) {
+        .Some(key) => {
+            out("$key\n")
+            out("Paste this into `verity --setupkey <key>` on another machine.\n")
+        }
+        .None => err("setup key failed"),
+    }
+}
+
+fn cmd_history(args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let name = positional(args.clone(), 0) ?? return
+    let limit_txt = arg_flag(args, "--limit") ?? "4000"
+    let limit = verity.core.timeutil.parse_num(limit_txt) ?? 4000
+    let text = verity.core.history.read_latest(verity.core.config.bot_history_dir(name), limit.to_u64())
+    if text.trim().len() == 0 {
+        out("(no history)\n")
+    } else {
+        out("${text}\n")
+    }
+}
+
+fn cmd_clear(args: Vec<str>) needs { sql.Db, std.sys.Stdio } {
+    let name = positional(args, 0) ?? return
+    match try verity.core.store.clear_memory(name.clone()) {
+        .Ok(_) => out("memory cleared for $name\n"),
+        .Err(_) => err("database error"),
+    }
+}
+
+fn cmd_reset() needs { sql.Db, std.sys.Stdio } {
+    let bots = match try verity.core.store.list_bots() {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    for b in bots {
+        let _ = try verity.core.store.remove_bot(b.name)
+    }
+    let _ = try verity.core.store.wipe_transient()
+    out("reset complete\n")
+}
+
+fn cmd_status() needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cfg = verity.core.config.Config.load()
+    let bots = try verity.core.store.list_bots()
+    let n = match bots { .Ok(b) => b.len(), .Err(_) => 0 }
+    let alive = !verity.core.liveness.serve_heartbeat_stale()
+    out("bridge: ${if alive { "alive" } else { "down" }}\nbots: $n\nwork model: ${cfg.work_model()}\nchat model: ${cfg.chat_model()}\nweb bind: ${cfg.web_bind()}\ntailscale serve: ${cfg.tailscale()}\n")
+}
+
+fn cmd_backup(cfg: verity.core.config.Config) needs { sql.Db, http.Client, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let res = verity.core.backup.upload_to_owner(cfg)
+    if res.ok {
+        out("backup uploaded: ${res.note}\n")
+    } else {
+        err("backup failed: ${res.note}")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, sql.Error } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0 { owned(args.get_view(0) ?? "") } else { "help".clone() }
+        let rest: Vec<str> = if args.len() > 1 {
+            let v = Vec.new<str>()
+            let i: u64 = 1
+            while i < args.len() {
+                v.push(owned(args.get_view(i) ?? ""))
+                i = i + 1
+            }
+            v
+        } else { Vec.new<str>() }
+        let db = verity.core.config.db_path()
+        if cmd == "--setupkey" {
+            let key_opt = positional(rest.clone(), 0)
+            match key_opt {
+                .Some(key) => {
+                    match verity.core.setupkey.apply(key) {
+                        .Some(true) => out("restored\n"),
+                        .Some(false) => err("setup key restore failed"),
+                        .None => err("invalid setup key"),
+                    }
+                }
+                .None => err("usage: verity --setupkey vsk1.…"),
+            }
+        } else if cmd == "getsetupkey" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_getsetupkey()
+            }
+        } else if cmd == "serve" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                verity.core.bridge.serve()
+            }
+        } else if cmd == "supervise" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                let self_update = has_flag(rest.clone(), "--self-update")
+                let serve_args = Vec.new<str>()
+                if has_flag(rest.clone(), "--echo") { serve_args.push("--echo".clone()) }
+                if has_flag(rest.clone(), "--no-context") { serve_args.push("--no-context".clone()) }
+                verity.core.supervisor.run(serve_args, self_update)
+            }
+        } else if cmd == "web" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                let cfg = verity.core.config.Config.load()
+                let bind = arg_flag(rest.clone(), "--bind") ?? cfg.web_bind()
+                let ts = !has_flag(rest, "--no-tailscale") && cfg.tailscale()
+                let _ = try { verity.core.web.serve(bind, ts)? } catch { _ => () }
+            }
+        } else if cmd == "death-watch" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_death_watch()
+            }
+        } else if cmd == "setup" {
+            out("Verity (Blood) setup\n\n")
+            out("1. Put api_id / api_hash in config.toml or run: verity config --api-id N --api-hash H\n")
+            out("2. Set owner_id: verity settings owner_id <your-telegram-user-id>\n")
+            out("3. Register a bot: verity bot new <name> <BotFather token>\n")
+            out("4. Run: verity serve   (or verity supervise)\n")
+            out("5. Browser surface: verity web   (exposed through tailscale serve)\n")
+        } else if cmd == "settings" {
+            cmd_settings(rest)
+        } else if cmd == "config" {
+            cmd_config(rest)
+        } else if cmd == "login" {
+            cmd_login(rest)
+        } else if cmd == "bot" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                let sub = positional(rest.clone(), 0) ?? "list"
+                if sub == "new" { cmd_bot_new(rest) }
+                else if sub == "newbot" { cmd_bot_newbot(rest) }
+                else if sub == "remove" || sub == "delete" { cmd_bot_remove(rest) }
+                else if sub == "rename" { cmd_bot_rename(rest) }
+                else { cmd_bot_list() }
+            }
+        } else if cmd == "status" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_status()
+            }
+        } else if cmd == "say" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_say(rest)
+            }
+        } else if cmd == "send" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_send(rest)
+            }
+        } else if cmd == "history" {
+            cmd_history(rest)
+        } else if cmd == "clear" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_clear(rest)
+            }
+        } else if cmd == "clear-chat" || cmd == "clearchat" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_clear(rest)
+            }
+        } else if cmd == "reset" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_reset()
+            }
+        } else if cmd == "backup" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                cmd_backup(verity.core.config.Config.load())
+            }
+        } else if cmd == "version" || cmd == "--version" || cmd == "-V" {
+            out("verity 0.1.0 (Blood rewrite)\n")
+        } else {
+            usage()
+        }
+    }
+}

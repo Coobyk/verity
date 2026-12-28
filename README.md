@@ -1,227 +1,177 @@
-# verity
+# Verity
 
-Named AI teammates in Telegram. Each teammate is a real Telegram bot with
-its own inbox and memory; direct messages are the primary interface. The
-`pi` coding agent is the default brain, `echo` is useful for smoke tests,
-and any CLI implementing the Agent Client Protocol can be plugged in with
-`acp:<command>`.
+A Blood implementation of Verity: named Telegram teammates, an ACP agent
+harness, Markdown history, reminders, MCP connect links, voice-note
+transcription, SQLite storage, settings, a portable supervisor, and a
+Tailscale-gated web surface.
 
-## What you get
+## Build and test
 
-- one Telegram DM per teammate — no forum group or topic plumbing required
-- user-side replies are delivered to the agent; agent replies come back as
-  the bot
-- queued turns survive restarts, with per-turn progress and interruption
-  controls
-- optional `/report` self-reflection posts written by the bots themselves
-- roster snapshots, backups, restores, and account transfer through
-  encrypted setup keys
-- deterministic avatar generation through
-  [BallsMaker](https://github.com/Coobyk/ballsmaker), an Android TDLib client,
-  a native WinUI 3 Windows client, and a cross-platform Rune GPU-rendered
-  desktop client
+```sh
+cd blood
+blood pkg lock
+blood check
+blood test
+blood build verity.cli.main -o ./build/verity
+```
 
-## Quick start
+For a single dev/CI gate, run the checked-in script:
 
-Requirements: Rust, Telegram API credentials from
-<https://my.telegram.org/apps>, and a phone-number-backed Telegram account.
-Bot tokens come from [@BotFather](https://t.me/BotFather).
+```sh
+./scripts/check.sh
+```
 
-```bash
-cargo build --release -p verity-cli
+It runs `blood pkg fetch` (so a fresh clone/CI has the pinned packages),
+`blood check`, and `blood test`, exiting non-zero on the first failure; CI
+invokes it directly via `.github/workflows/blood.yml`. During development:
 
-# interactive wizard: API credentials, login, harness, creates your
-# first bot via @BotFather. Also runs automatically on a bare `verity`
-# when nothing is configured yet.
+```sh
+blood check packages/verity-core/src/bridge.blood   # focused compile check
+blood test -k "reminder"                            # run matching tests
+blood lint                                          # advisory lints
+```
+
+Build the CLI binary and inspect its version:
+
+```sh
+blood build verity.cli.main -o ./build/verity
+./build/verity --version      # or: verity version / verity -V
+```
+
+Requirements: the `blood` toolchain (0.0.23+), `ffmpeg` for voice notes,
+`7z` or `tar` for backups, and `tailscale` for the tailnet web surface.
+
+For local end-to-end tests, `VERITY_API_BASE` overrides the Telegram Bot API
+base URL (for example `VERITY_API_BASE=http://127.0.0.1:18081` pointing at a
+mock server). The CLI's HTTP client permits loopback cleartext for this.
+
+## Layout
+
+- `packages/verity-core` — library:
+  - `config.blood` — `config.toml`, settings registry, masking, home layout
+  - `store.blood` — SQLite (bots, memory, kv, reminders, pending turns)
+  - `reminders.blood` — natural-language one-shot and recurring reminders
+  - `history.blood` — `latest.md`, daily files, compaction, search
+  - `botapi.blood` — Telegram Bot API client (rich messages, reactions, uploads)
+  - `harness.blood`, `acp.blood` — echo/pi/ACP providers and JSON-RPC over stdio
+  - `bridge.blood` — polling loop, turn orchestration, markers, recovery, web chat
+  - `turn_coord.blood` — per-bot burst coalescing and reply-timing state
+  - `mcp.blood` — `mcp.json`, ACP server serialization, connect tokens/pages
+  - `voice.blood` — ffmpeg + custom command/whisper/sherpa-onnx transcription
+  - `webhooks.blood` — signed webhook parsing and prompt formatting
+  - `liveness.blood`, `supervisor.blood` — heartbeats, restart flags, crash limit
+  - `web.blood`, `tailscale.blood` — raw HTTP/1.1 server, dashboard/API, Tailscale
+  - `pfp.blood` — BallsMaker avatar geometry + rasterizer + PNG encoder
+  - `aes.blood` — AES-256 block cipher, IGE mode, DH key derivation (MTProto foundation)
+  - `backup.blood`, `reply.blood`, `exec.blood`, `timeutil.blood`
+- `packages/verity-cli` — the `verity` binary
+- `packages/verity-core/tests.blood` — unit tests (settings, store, reminders,
+  history, markers, reply splitting, webhooks, MCP, ACP model mapping, echo bridge)
+- `packages/verity-core/marker_parity_tests.blood` and
+  `packages/verity-core/fixtures/marker_parity.md` — marker extraction cases
+  mirrored from the Rust bridge (`:::remember`, `:::remind`, `:::split`,
+  `:::mcp_link`, `:::restart`, fenced-code handling, malformed input)
+
+## CLI
+
+```sh
 verity setup
-
-# wake the bot and talk to it
-verity say scout "say hello"
+verity settings [key value]
+verity config --api-id N --api-hash H --api-token T --api-bind ADDR
+verity login [--phone NUM] [--code CODE]   # log in the user-side MTProto session
+verity bot list | bot new NAME TOKEN [PROVIDER] [INSTRUCTIONS] | bot newbot NAME USERNAME | bot remove NAME
+verity say BOT TEXT          # run a prompt as the owner and deliver to Telegram
+verity send BOT TEXT         # post as the bot into the owner DM
+verity history BOT [--limit N]
+verity clear BOT | clear-chat BOT | reset
+verity backup
+verity serve                 # bridge loop
+verity supervise [--self-update]
+verity web [--bind ADDR] [--no-tailscale]
+verity death-watch           # DM new death reports to the owner
+verity getsetupkey           # print a vsk1. key that restores this install
+verity --setupkey KEY        # restore an install from a vsk1. key
+verity status
 ```
 
-Prefer manual control? The underlying commands are still there:
-`verity config` (API credentials), `verity login`, `verity bot create`
-(make a bot through @BotFather as your user) and `verity bot new`
-(register an existing token).
+`VERITY_HOME` overrides the default `~/verity` home. `config.toml` keeps the
+same settings as the Rust build; `web_bind` (default `127.0.0.1:7743`) and
+`tailscale_serve` (default `true`) are added for the browser surface.
 
-`login` uses an isolated `~/verity/pi` home on first use so it can install
-the `pi` coding agent and the Telegram skills without changing your normal
-pi configuration.
+## Web surface and Tailscale
 
-Useful commands:
+`verity web` starts a small HTTP/1.1 server on `web_bind` and, unless
+`--no-tailscale` is passed (or `tailscale_serve = false`), runs:
 
-```bash
-verity serve                 # foreground bridge; Ctrl-C stops it
-verity supervise             # self-restarting bridge (see Deployment)
-verity bot list             # roster
-verity say scout status      # send an instruction to scout
-verity send scout "hello"    # post as scout in your DM with scout
-verity backup                # create and upload an unencrypted backup archive
-verity restore               # restore newest archive from the lead-bot DM
-verity self-update           # fetch origin/main, rebuild, recycle serve
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:<port>
 ```
 
-`serve` is the raw bridge. `supervise` is normally what you want for a
-long-running installation: it starts `serve` as a child, restarts crashes
-with backoff, notices stale heartbeats, honors deliberate shutdowns, and
-recycles the child after self-updates.
+That exposes the UI only on the tailnet at `https://<machine>.<tailnet>.ts.net/`.
+The dashboard has three tabs:
 
-## Configuration
+- **Chat** — pick a teammate and run a turn from the browser; replies stay in
+  the browser (`POST /api/chat`).
+- **Status** — bridge heartbeat, roster, active reminders.
+- **Settings** — edit every setting with secret masking.
 
-`~/verity/config.toml`:
+API routes: `GET /api/health`, `GET /api/status`, `GET /api/bots`,
+`GET|POST /api/settings`, `POST /api/chat`, `GET /api/history`,
+`GET|POST /api/reminders`, `GET|POST /connect` (MCP connect flow), and
+`POST /api/webhook[/:bot]` (verified with `x-webhook-secret`).
 
-```toml
-api_id = 123456
-api_hash = "…"
-pi_bin = "pi"                 # optional override
-api_bind = "127.0.0.1:7742"   # optional; mobile JSON API
-api_token = "…"               # optional bearer token for that API
-```
+## Behaviour notes and current gaps
 
-`~/verity/state.sqlite` stores the roster, queued/completed turns, progress
-checkpoints, and backup bookkeeping. `~/verity/tg.session` is the MTProto
-user session. Both contain sensitive account material and are protected
-with owner-only permissions on unix-like systems.
-
-## Deployment without systemd
-
-systemd is optional. The portable deployment path is:
-
-```bash
-cargo build --release -p verity-cli
-./target/release/verity supervise --self-update
-```
-
-`--self-update` fetches and fast-forwards `origin/main`, rebuilds the
-release binaries, and restarts the serve child. Update cadence defaults to
-900 seconds and can be changed:
-
-```bash
-verity supervise --self-update --self-update-every 1800
-```
-
-Autostart is deliberately independent from Verity: use systemd if you have
-it, but launchd, Windows Task Scheduler, tmux, a container orchestrator,
-or any other process launcher can start `verity supervise`. The supervisor
-itself only needs to spawn and monitor child processes.
-
-### Windows/self-update note
-
-Windows cannot overwrite a running executable. For self-updating Windows
-installs, run the supervisor copy outside the repository and point it at
-the rebuildable release binary:
-
-```powershell
-cargo build --release -p verity-cli
-copy target\release\verity.exe $env:USERPROFILE\verity-supervisor.exe
-$env:VERITY_SERVE_BIN = "$PWD\target\release\verity.exe"
-& $env:USERPROFILE\verity-supervisor.exe supervise --self-update
-```
-
-On unix-like systems this split is usually unnecessary because the running
-binary can be replaced in place.
-
-### systemd compatibility
-
-The older Linux integration remains available where systemd exists:
-`verity watchdog` can inspect and restart `verity.service`, restores can
-reenable restored user units, and self-update first tries
-`systemctl --user try-restart verity.service`. These are compatibility
-paths, not requirements. A machine without systemd uses `verity supervise`.
-
-## Backups, restores, and moving machines
-
-There are two related but different flows.
-
-### Regular backups
-
-```bash
-verity backup                 # create + upload now
-verity restore                # scan lead-bot DM for newest archive
-verity restore backup.7z      # restore a local archive
-```
-
-Regular backups are intentionally plain, unencrypted 7z archives. They include the
-MTProto user session, registered bot tokens, roster metadata, workspace
-memory, and optional extra dotfiles. Verity's current threat model treats
-Telegram as the transport and storage boundary for these files, so the
-backup archive itself is not encrypted. **Anyone who obtains one of these
-backup files can use the contained session and bot tokens.** Treat backup
-files as highly sensitive account material.
-
-While `serve` runs, an automatic backup runs every six hours and uploads the
-archive to the owner's DM with the lead bot. `VERITY_BACKUP_EVERY` overrides
-the cadence in seconds; `0` disables it.
-
-### Encrypted setup keys
-
-Setup keys are the machine-to-machine handoff flow and are encrypted.
-`verity getsetupkey` prompts for a password on the source machine, uploads
-the encrypted archive through the lead bot, and prints a `vsk1.` key. The
-key contains both the password and file reference, so treat it as a full
-credential. On the new machine, `verity --setupkey <key>` downloads and
-restores it.
-
-```bash
-verity getsetupkey
-verity --setupkey vsk1....   # on the new machine
-```
-
-### Restore
-
-`verity restore` extracts archives through a staging directory and rollback
-backup so unrelated files are not overwritten. Restored systemd user units
-are enabled only when systemd is present; otherwise the restore still
-succeeds and `verity supervise` is the portable way to run the bridge.
-
-## Agent control surface
-
-Bots stay quiet while a prompt is in progress. They publish one-line
-progress markers into the user DM and flush progress every 30 seconds:
-
-- `:::progress ...:::` / `:::endprogress:::`
-- `:::restart:::`
-- `:::shutdown:::`
-- `:::backup:::`
-- `:::report ...:::`
-- `:::typing-start:::`, `:::typing-stop:::`, `:::notify:::`
-
-Destructive actions require a human confirmation quiz. Permission prompts
-from ACP-compatible agents are auto-approved with the most permissive
-`allow_*` choice. That is intentional for autonomous operation, but it
-means a bot's agent has broad host authority; run bots in a sandbox or on
-an account/machine whose authority matches that trust model.
-
-## Android
-
-`android/` is a native TDLib client. It talks to Telegram directly rather
-than proxying through the bridge host. See [android/README.md](android/README.md).
-The Rust JSON API in `verity-core` remains available as a lightweight
-companion/control API, but it is not required by the Android app.
-
-## Other pieces
-
-- [BallsMaker](https://github.com/Coobyk/ballsmaker) — deterministic avatar
-  renderer, with a browser demo at <https://balls.coobyk.com>
-- `windows/` — native WinUI 3 Windows shell; see
-  [windows/README.md](windows/README.md)
-- `crates/verity-winui-host` — Rust JSON-lines backend used by the WinUI shell
-- `crates/verity-gui` — cross-platform Rune GPU-rendered desktop client with
-  Telegram onboarding, a first-run wizard that sets up the main agent
-  (harness detection/install and DM bootstrap — further agents are created
-  by prompting that agent), Grok Bot-inspired dark styling with BallsMaker
-  avatars, file/photo attachments uploaded over MTProto, math rendering,
-  and headless `--snap`/`--tree` verification
-- `crates/verity-math` — Typst/mitex LaTeX-to-PNG renderer, exposed to
-  Android through JNI
-
-## Development
-
-```bash
-cargo fmt
-cargo test -p verity-core -p verity-cli -p verity-winui-host
-```
-
-On Windows, `powershell -ExecutionPolicy Bypass -File windows\build.ps1`
-builds the WinUI shell and its Rust host. A JSON API harness and mock Bot
-API tests are included in `verity-core`.
+- Telegram bots talk through the Bot API; the user-side MTProto session is
+  available via `verity login [--phone NUM] [--code CODE]`. `say` sends the
+  prompt as the logged-in user (resolving the bot's username to its peer), while
+  `send` stays on the Bot API. `owner_id` in `config.toml` is still required
+  for the bridge to accept DMs.
+- The Rune desktop GUI and WinUI host are not ported; the Tailscale web surface
+  replaces them.
+- ACP sessions are persistent per `(provider spec, bot)` (same as the Rust
+  runtime): the first turn sends the full system prompt, later turns send only
+  the new user message, model/reasoning switches go through
+  `session/set_config_option`, and a failed or timed-out turn poisons the
+  session so the next turn reconnects with full context.
+- Native draft streaming is wired for `stream_replies = draft | rich_draft`
+  (`sendMessageDraft` / `sendRichMessageDraft`, throttled previews, silent
+  fallback to a normal reply on failure).
+- Dynamic reply timing mirrors the Rust coordinator in `turn_coord.blood`: each
+  bot runs its own lane (a poller and a worker sharing one coordinator), the
+  first message starts immediately, a message arriving while a reply is still
+  generating interrupts it (the unsent draft is discarded) and the coalesced
+  batch waits out the quiet window — 5s, or 10s while the owner is typing
+  (typing state comes from the MTProto update stream, `typing.blood`). Bursts
+  are joined with newlines and answered against the newest message id.
+- Bots run concurrently: `serve` starts one lane per bot and picks up newly
+  registered bots while running.
+- Voice transcription normalizes through `ffmpeg` and uses `voice_cmd`,
+  `whisper-cli`, or the bundled sherpa-onnx runtime. On linux x86_64 the
+  pinned sherpa-onnx runtime plus int8 Whisper model (`tiny` default, `base`
+  selectable) are downloaded once into `~/verity/models/voice`, mirroring the
+  Rust installer.
+- Slow turns (12s+) post one `⏳ working…` progress message, edit it every 20s
+  with the elapsed count, and delete it when the reply lands.
+- `aes.blood` (AES-256 + IGE) and `mtproto*.blood` (DH handshake, MTProto 2.0
+  message layer, TL auth/messages codec, session + RPC client).
+- `verity death-watch` watches `~/verity/deaths` and DMs each new Markdown
+  report to the owner (Markdown body + document), remembering sent filenames
+  in `~/.local/state/verity-deaths-sent`. AI enrichment of watchdog reports
+  is not ported.
+- Cancellation is early: an interrupting message aborts the live ACP child.
+  `:::spawn:::` helpers run in parallel on their own ACP sessions (up to three).
+- `verity getsetupkey` packs an AES-encrypted 7z setup archive into the owner
+  DM and prints a `vsk1.` key; `verity --setupkey <key>` downloads and unpacks
+  it into the verity home.
+- `:::pfp:::` / `:::pfp <seed>:::` renders a BallsMaker avatar (the same seeded
+  silhouette geometry, palette, and stadium eyes ported from the pfp crate)
+  with a small scanline rasterizer and PNG encoder, then uploads it with
+  `setProfilePhoto`.
+- The fast-lane routing heuristic (`quick_prompt`, work vocabulary, object
+  words, `VERITY_FAST_MODEL`) is ported from the Rust bridge.
+- The web server handles one request at a time, which suits a single-owner
+  tailnet service.
+- Replies are delivered with `sendMessage` plus Markdown/plain fallbacks. The
+  Telegram rich-message endpoint returned `ok:true` without delivering messages
+  in live testing, so it is not on the default send path.

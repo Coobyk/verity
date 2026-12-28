@@ -1,0 +1,334 @@
+namespace verity.core.config
+
+pub const DEFAULT_WORK_MODEL: str = "agentastic:code-free-high"
+pub const DEFAULT_CHAT_MODEL: str = "agentastic:code-free-low"
+pub const DEFAULT_STREAM_REPLIES: str = "off"
+pub const DEFAULT_WEB_BIND: str = "127.0.0.1:7743"
+
+@derive(std.Json, std.Eq)
+pub struct SettingSpec {
+    pub key: str,
+    pub label: str,
+    pub secret: bool,
+    pub default: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Config {
+    pub api_id: Option<i64> = .None
+    pub api_hash: Option<str> = .None
+    pub owner_id: Option<i64> = .None
+    pub pi_bin: Option<str> = .None
+    pub api_bind: Option<str> = .None
+    pub api_token: Option<str> = .None
+    pub work_model: Option<str> = .None
+    pub chat_model: Option<str> = .None
+    pub stream_replies: Option<str> = .None
+    pub public_url: Option<str> = .None
+    pub webhook_secret: Option<str> = .None
+    pub voice_cmd: Option<str> = .None
+    pub voice_model: Option<str> = .None
+    pub web_bind: Option<str> = .None
+    pub tailscale_serve: Option<bool> = .None
+}
+
+pub fn settings() -> Vec<SettingSpec> {
+    let out = Vec.new<SettingSpec>()
+    out.push(SettingSpec { key: "work_model", label: "work model (subagents & heavy work)", secret: false, default: DEFAULT_WORK_MODEL })
+    out.push(SettingSpec { key: "chat_model", label: "chat model (main conversation)", secret: false, default: DEFAULT_CHAT_MODEL })
+    out.push(SettingSpec { key: "stream_replies", label: "native Telegram streaming (off|draft|rich_draft)", secret: false, default: DEFAULT_STREAM_REPLIES })
+    out.push(SettingSpec { key: "public_url", label: "public base URL for MCP connect links", secret: false, default: "" })
+    out.push(SettingSpec { key: "webhook_secret", label: "webhook secret (defaults to api_token)", secret: true, default: "" })
+    out.push(SettingSpec { key: "voice_cmd", label: "custom voice transcription command", secret: false, default: "" })
+    out.push(SettingSpec { key: "voice_model", label: "voice CPU model override", secret: false, default: "" })
+    out.push(SettingSpec { key: "api_id", label: "Telegram api_id", secret: false, default: "" })
+    out.push(SettingSpec { key: "api_hash", label: "Telegram api_hash", secret: true, default: "" })
+    out.push(SettingSpec { key: "owner_id", label: "owner user id", secret: false, default: "" })
+    out.push(SettingSpec { key: "pi_bin", label: "pi binary", secret: false, default: "pi" })
+    out.push(SettingSpec { key: "api_bind", label: "API / webhook / MCP bind address", secret: false, default: "" })
+    out.push(SettingSpec { key: "api_token", label: "API bearer token", secret: true, default: "" })
+    out.push(SettingSpec { key: "web_bind", label: "web surface bind address", secret: false, default: DEFAULT_WEB_BIND })
+    out.push(SettingSpec { key: "tailscale_serve", label: "expose the web surface through tailscale serve (true|false)", secret: false, default: "true" })
+    out
+}
+
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VERITY_HOME") is .Some(h) {
+        return h
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        return "$h/verity"
+    }
+    "verity"
+}
+
+pub fn config_path() -> str needs { std.sys.Env } { "${home()}/config.toml" }
+pub fn db_path() -> str needs { std.sys.Env } { "${home()}/state.sqlite" }
+pub fn session_path() -> str needs { std.sys.Env } { "${home()}/tg.session" }
+pub fn mcp_path() -> str needs { std.sys.Env } { "${home()}/mcp.json" }
+pub fn bots_dir() -> str needs { std.sys.Env } { "${home()}/bots" }
+pub fn backup_dir() -> str needs { std.sys.Env } { "${home()}/backups" }
+pub fn deaths_dir() -> str needs { std.sys.Env } { "${home()}/deaths" }
+
+pub fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let trimmed = name.trim()
+    for c in trimmed.chars() {
+        if c >= 48 && c <= 57 { out.push_byte(c.to_u8()) }
+        else if c >= 65 && c <= 90 { out.push_byte((c + 32).to_u8()) }
+        else if c >= 97 && c <= 122 { out.push_byte(c.to_u8()) }
+        else if c == 45 || c == 95 { out.push_byte(c.to_u8()) }
+        else { out.push_byte(45) }
+    }
+    let text = out.to_str() ?? "default"
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == 45 { start = start + 1 }
+    while end > start && text.byte(end - 1) == 45 { end = end - 1 }
+    if start >= end {
+        return "default"
+    }
+    let view = text[start..end]
+    view.clone()
+}
+
+pub fn bot_dir(name: str) -> str needs { std.sys.Env } { "${bots_dir()}/${slug(name)}" }
+pub fn bot_history_dir(name: str) -> str needs { std.sys.Env } { "${bot_dir(name)}/history" }
+
+pub fn chmod_private(path: str) needs { std.sys.Process } {
+    // Credentials stay owner-readable only; best effort.
+    let c = std.sys.command("chmod")
+    std.sys.arg(mut c, "600")
+    std.sys.arg(mut c, path)
+    let _ = try { let _ = std.sys.Process.run(c)?; () } catch { _ => () }
+}
+
+fn toml_escape(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in value.chars() {
+        if c == 34 { out.push_str("\\\"") }
+        else if c == 92 { out.push_str("\\\\") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else { out.push_byte(c.to_u8()) }
+    }
+    out.to_str() ?? ""
+}
+
+fn set_opt_str(mut out: str, key: str, value: Option<str>) {
+    if value is .Some(v) {
+        out.push("$key = \"")
+        out.push(toml_escape(v))
+        out.push("\"\n")
+    }
+}
+
+fn set_opt_int(mut out: str, key: str, value: Option<i64>) {
+    if value is .Some(v) {
+        out.push("$key = $v\n")
+    }
+}
+
+pub fn Config.toml(cfg: Config) -> str {
+    let out = ""
+    set_opt_int(mut out, "api_id", cfg.api_id)
+    set_opt_str(mut out, "api_hash", cfg.api_hash)
+    set_opt_int(mut out, "owner_id", cfg.owner_id)
+    set_opt_str(mut out, "pi_bin", cfg.pi_bin)
+    set_opt_str(mut out, "api_bind", cfg.api_bind)
+    set_opt_str(mut out, "api_token", cfg.api_token)
+    set_opt_str(mut out, "work_model", cfg.work_model)
+    set_opt_str(mut out, "chat_model", cfg.chat_model)
+    set_opt_str(mut out, "stream_replies", cfg.stream_replies)
+    set_opt_str(mut out, "public_url", cfg.public_url)
+    set_opt_str(mut out, "webhook_secret", cfg.webhook_secret)
+    set_opt_str(mut out, "voice_cmd", cfg.voice_cmd)
+    set_opt_str(mut out, "voice_model", cfg.voice_model)
+    set_opt_str(mut out, "web_bind", cfg.web_bind)
+    if cfg.tailscale_serve is .Some(v) {
+        out.push("tailscale_serve = $v\n")
+    }
+    out
+}
+
+pub fn Config.load() -> Config needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return Config {} }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { return Config {} }
+    let parsed = try toml.parse(text)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(_) => return Config {},
+    }
+    Config {
+        api_id: doc.get_int("api_id")
+        api_hash: doc.get_str("api_hash")
+        owner_id: doc.get_int("owner_id")
+        pi_bin: doc.get_str("pi_bin")
+        api_bind: doc.get_str("api_bind")
+        api_token: doc.get_str("api_token")
+        work_model: doc.get_str("work_model")
+        chat_model: doc.get_str("chat_model")
+        stream_replies: doc.get_str("stream_replies")
+        public_url: doc.get_str("public_url")
+        webhook_secret: doc.get_str("webhook_secret")
+        voice_cmd: doc.get_str("voice_cmd")
+        voice_model: doc.get_str("voice_model")
+        web_bind: doc.get_str("web_bind")
+        tailscale_serve: doc.get_bool("tailscale_serve")
+    }
+}
+
+pub fn Config.save(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = home()
+    let _ = try std.sys.Fs.make_dir_all(home)
+    let path = config_path()
+    let body = cfg.toml()
+    let written = try std.sys.Fs.write(path, std.bytes.of_str(body))
+    match written {
+        .Ok(_) => {
+            chmod_private(path)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+pub fn Config.work_model(cfg: Config) -> str {
+    let m = cfg.work_model ?? DEFAULT_WORK_MODEL
+    m.clone()
+}
+
+pub fn Config.chat_model(cfg: Config) -> str {
+    let m = cfg.chat_model ?? DEFAULT_CHAT_MODEL
+    m.clone()
+}
+
+pub fn Config.stream_mode(cfg: Config) -> str {
+    match cfg.stream_replies {
+        .Some(v) => {
+            let t = v.trim()
+            if t == "draft" { "draft" } else if t == "rich_draft" { "rich_draft" } else { "off" }
+        }
+        .None => "off",
+    }
+}
+
+pub fn Config.web_bind(cfg: Config) -> str {
+    let m = cfg.web_bind ?? DEFAULT_WEB_BIND
+    m.clone()
+}
+
+pub fn Config.tailscale(cfg: Config) -> bool {
+    cfg.tailscale_serve ?? true
+}
+
+pub fn Config.get(cfg: Config, key: str) -> Option<str> {
+    match key {
+        "api_id" => cfg.api_id.map { move v => "$v" },
+        "api_hash" => cfg.api_hash.clone(),
+        "owner_id" => cfg.owner_id.map { move v => "$v" },
+        "pi_bin" => cfg.pi_bin.clone(),
+        "api_bind" => cfg.api_bind.clone(),
+        "api_token" => cfg.api_token.clone(),
+        "work_model" => cfg.work_model.clone(),
+        "chat_model" => cfg.chat_model.clone(),
+        "stream_replies" => cfg.stream_replies.clone(),
+        "public_url" => cfg.public_url.clone(),
+        "webhook_secret" => cfg.webhook_secret.clone(),
+        "voice_cmd" => cfg.voice_cmd.clone(),
+        "voice_model" => cfg.voice_model.clone(),
+        "web_bind" => cfg.web_bind.clone(),
+        "tailscale_serve" => if cfg.tailscale_serve is .Some(v) { Option.Some(if v { "true" } else { "false" }) } else { .None },
+        _ => .None,
+    }
+}
+
+fn known_key(key: str) -> bool {
+    for spec in settings() {
+        if spec.key == key { return true }
+    }
+    false
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    try { let v = std.num.parse_i64(s)?; Option.Some(v) } catch { _ => .None }
+}
+
+pub fn Config.with_set(cfg: Config, key: str, value: Option<str>) -> Option<Config> {
+    if !known_key(key) {
+        return .None
+    }
+    let next = cfg.clone()
+    match key {
+        "api_id" => { next.api_id = value.clone().and_then { move v => parse_i64_opt(v) } }
+        "api_hash" => next.api_hash = value.clone(),
+        "owner_id" => { next.owner_id = value.clone().and_then { move v => parse_i64_opt(v) } }
+        "pi_bin" => next.pi_bin = value.clone(),
+        "api_bind" => next.api_bind = value.clone(),
+        "api_token" => next.api_token = value.clone(),
+        "work_model" => next.work_model = value.clone(),
+        "chat_model" => next.chat_model = value.clone(),
+        "stream_replies" => next.stream_replies = value.clone(),
+        "public_url" => next.public_url = value.clone(),
+        "webhook_secret" => next.webhook_secret = value.clone(),
+        "voice_cmd" => next.voice_cmd = value.clone(),
+        "voice_model" => next.voice_model = value.clone(),
+        "web_bind" => next.web_bind = value.clone(),
+        "tailscale_serve" => {
+            next.tailscale_serve = value.clone().map { move v => v.trim() == "true" || v.trim() == "1" || v.trim() == "on" }
+        }
+        _ => {}
+    }
+    Option.Some(next)
+}
+
+fn mask_secret(value: str) -> str {
+    if value.len() > 4 {
+        let start = value.len() - 4
+        return "••••${value[start..]}".clone()
+    }
+    value.clone()
+}
+
+pub fn Config.render_settings(cfg: Config) -> Vec<str> {
+    let out = Vec.new<str>()
+    for spec in settings() {
+        let value = cfg.get(spec.key)
+        let display = match value {
+            .Some(v) => if spec.secret { mask_secret(v) } else { v },
+            .None => {
+                if spec.default == "" { "(unset)" } else { "${spec.default} (default)" }
+            }
+        }
+        out.push("${spec.key} = $display")
+    }
+    out
+}
+
+pub fn Config.api_credentials(cfg: Config) -> Option<(i64, str)> needs { std.sys.Env } {
+    let id: Option<i64> = match cfg.api_id {
+        .Some(i) => Option.Some(i),
+        .None => match std.sys.Env.var("TG_API_ID") {
+            .Some(v) => parse_i64_opt(v),
+            .None => Option.None,
+        },
+    }
+    let hash: Option<str> = match cfg.api_hash {
+        .Some(h) => Option.Some(owned(h)),
+        .None => std.sys.Env.var("TG_API_HASH"),
+    }
+    match (id, hash) {
+        (.Some(i), .Some(h)) => Option.Some((i, h)),
+        _ => .None,
+    }
+}

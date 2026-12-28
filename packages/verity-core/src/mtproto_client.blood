@@ -1,0 +1,536 @@
+namespace verity.core.mtproto_client
+
+// High-level MTProto client: a persisted encrypted session, a minimal RPC
+// layer over the abridged TCP connection, and the calls Verity needs
+// (login, self, send message, history, typing, online status).
+
+pub struct Session {
+    pub auth_key: Vec<u8> = Vec.new<u8>()
+    pub salt: i64 = 0
+    pub session_id: i64 = 0
+    pub time_offset: i32 = 0
+    pub dc_id: i32 = 2
+    pub user_id: i64 = 0
+    pub access_hash: i64 = 0
+    pub username: str = ""
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn read_i64(bytes: Vec<u8>, off: u64) -> i64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        out = out | (bytes[off + i].to_u64() << (i * 8))
+        i = i + 1
+    }
+    out.to_i64()
+}
+
+fn put_i64(mut b: std.bytes.Bytes, v: i64) {
+    b.push_u64_le(v.to_u64())
+}
+
+// Session file layout: magic "vms1" | dc_id(i32) | user_id(i64) | access_hash(i64)
+// | salt(i64) | session_id(i64) | time_offset(i32) | auth_key_len(u16) | auth_key
+const SESSION_MAGIC: str = "vms1"
+
+pub fn save_session(path: str, session: Session) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(SESSION_MAGIC)
+    b.push_u32_le(session.dc_id.to_u32())
+    b.push_u64_le(session.user_id.to_u64())
+    b.push_u64_le(session.access_hash.to_u64())
+    b.push_u64_le(session.salt.to_u64())
+    b.push_u64_le(session.session_id.to_u64())
+    b.push_u32_le(session.time_offset.to_u32())
+    b.push_u16_le(session.auth_key.len().to_u16())
+    b.push_bytes(session.auth_key.view_of())
+    let data = std.bytes.Bytes.into_vec(move b)
+    try { std.sys.Fs.write(path, data)?; true } catch { _ => false }
+}
+
+pub fn load_session(path: str) -> Option<Session> needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => return Option.None }
+    if data.len() < 44 { return Option.None }
+    if data[0] != 118 || data[1] != 109 || data[2] != 115 || data[3] != 49 { return Option.None }
+    let dc_id = (data[4].to_u32() | data[5].to_u32() << 8 | data[6].to_u32() << 16 | data[7].to_u32() << 24).to_i32()
+    let user_id = read_i64(data.clone(), 8)
+    let access_hash = read_i64(data.clone(), 16)
+    let salt = read_i64(data.clone(), 24)
+    let session_id = read_i64(data.clone(), 32)
+    let time_offset = (data[40].to_u32() | data[41].to_u32() << 8 | data[42].to_u32() << 16 | data[43].to_u32() << 24).to_i32()
+    let klen = data[44].to_u64() | (data[45].to_u64() << 8)
+    if data.len() < 46 + klen { return Option.None }
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    while i < klen { key.push(data[46 + i]); i = i + 1 }
+    Option.Some(Session {
+        auth_key: key,
+        salt: salt,
+        session_id: session_id,
+        time_offset: time_offset,
+        dc_id: dc_id,
+        user_id: user_id,
+        access_hash: access_hash,
+        username: owned(""),
+    })
+}
+
+// --- RPC -----------------------------------------------------------------
+
+pub struct Client {
+    pub fd: Vec<std.os.Fd>
+    pub session: Session
+    pub api_id: i32 = 0
+    pub path: str = ""
+    pub last_msg_id: i64 = 0
+    pub seq_no: i32 = 0
+}
+
+const API_LAYER: i32 = 233
+
+/// Wrap a query in initConnection + invokeWithLayer so the server uses the
+/// TL layer the Blood codec was generated from.
+fn init_wrap(api_id: i32, query: Vec<u8>) -> Vec<u8> {
+    let q = std.bytes.Bytes.new()
+    // initConnection#c1cd5ea9 flags:# api_id:int ...
+    q.push_u32_le(0xc1cd5ea9)
+    q.push_u32_le(0)
+    q.push_u32_le(api_id.to_u32())
+    verity.core.mtproto.w_bytes(mut q, std.bytes.of_str("Verity"))
+    verity.core.mtproto.w_bytes(mut q, std.bytes.of_str("linux"))
+    verity.core.mtproto.w_bytes(mut q, std.bytes.of_str("0.1.0"))
+    verity.core.mtproto.w_bytes(mut q, std.bytes.of_str("en"))
+    verity.core.mtproto.w_bytes(mut q, std.bytes.of_str(""))
+    verity.core.mtproto.w_bytes(mut q, std.bytes.of_str("en"))
+    q.push_bytes(query.view_of())
+    let o = std.bytes.Bytes.new()
+    o.push_u32_le(0xda9b0d0d)
+    o.push_u32_le(API_LAYER.to_u32())
+    o.push_bytes(q.view_of())
+    std.bytes.Bytes.into_vec(move o)
+}
+
+fn next_msg_id(session: Session, last: i64) -> i64 needs { std.sys.Clock } {
+    let now = verity.core.mtproto.next_msg_id().to_i64() + session.time_offset.to_i64() * 4294967296i64
+    let base = (now / 4) * 4
+    if base > last { base } else { last + 4 }
+}
+
+pub fn dc_host(dc: i32) -> str {
+    if dc == 1 { return "149.154.175.53".clone() }
+    if dc == 2 { return "149.154.167.50".clone() }
+    if dc == 3 { return "149.154.175.100".clone() }
+    if dc == 4 { return "149.154.167.91".clone() }
+    if dc == 5 { return "91.108.56.130".clone() }
+    "149.154.167.50".clone()
+}
+
+fn client_connect_dc(dc: i32) -> Option<std.os.Fd> needs { std.sys.Net } {
+    verity.core.mtproto.conn_connect(dc_host(dc), verity.core.mtproto.DC_PORT)
+}
+
+fn client_connect() -> Option<std.os.Fd> needs { std.sys.Net } {
+    client_connect_dc(2)
+}
+
+/// Open (or create) an encrypted session: load the session file, or run the
+/// DH handshake when there is none.
+pub fn open(path: str, api_id: i32) -> Option<Client> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let session = match load_session(path.clone()) {
+        .Some(s) => s,
+        .None => {
+            let fd = client_connect() ?? return Option.None
+            let key = verity.core.mtproto.generate_auth_key(fd) ?? {
+                std.sys.Net.close_quiet(fd)
+                return Option.None
+            }
+            std.sys.Net.close_quiet(fd)
+            let rb = verity.core.mtproto.random_bytes(8)
+            let sid_u: u64 = 0
+            let i: u64 = 0
+            while i < 8 { sid_u = sid_u | (rb[i].to_u64() << (i * 8)); i = i + 1 }
+            let fresh = Session { auth_key: key.data, salt: key.salt, session_id: sid_u.to_i64(), time_offset: key.time_offset }
+            let _ = save_session(path.clone(), fresh.clone())
+            fresh
+        }
+    }
+    if session.auth_key.len() != 256 { return Option.None }
+    session.session_id = random_i64()
+    let _ = save_session(path.clone(), session.clone())
+    let fd = client_connect_dc(session.dc_id) ?? return Option.None
+    let fds = Vec.new<std.os.Fd>()
+    fds.push(fd)
+    Option.Some(Client { fd: fds, session: session, api_id: api_id, path: path.clone(), last_msg_id: 0, seq_no: 0 })
+}
+
+pub fn close(move c: Client) needs { std.sys.Net } {
+    Vec.drain_with(move c.fd) { move f => {
+        std.sys.Net.close_quiet(move f)
+    } }
+}
+
+fn slice_vec(v: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = from
+    while i < to && i < v.len() { out.push(v[i]); i = i + 1 }
+    out
+}
+
+pub struct RpcReply {
+    pub found: bool = false
+    pub ok: bool = false
+    pub result: Vec<u8> = Vec.new<u8>()
+    pub error_code: i32 = 0
+    pub error_msg: str = ""
+}
+
+/// Look for an rpc_result / rpc_error inside a top-level body (which may be
+/// wrapped in a msg_container#73f1f8dc).
+fn unwrap_result(body: Vec<u8>, mid: i64) -> RpcReply needs { std.sys.Stdio } {
+    let r = verity.core.mtproto_tl.TlRd { buf: body.clone(), pos: 0 }
+    let ctor = verity.core.mtproto_tl.tl_u32(mut r)
+    if ctor == 0xf35c6d01 {
+        let req = verity.core.mtproto_tl.tl_i64(mut r)
+        // Single in-flight request: accept the reply even if the server
+        // reported an earlier msg_id (retransmitted result after a reconnect).
+        let _ = req
+        let res = slice_vec(body.clone(), r.pos, body.len())
+        // rpc_result may carry an rpc_error object.
+        if res.len() >= 4 {
+            let first = res[0].to_u32() | (res[1].to_u32() << 8) | (res[2].to_u32() << 16) | (res[3].to_u32() << 24)
+            if first == 0x2144ca19 {
+                let r2 = verity.core.mtproto_tl.TlRd { buf: res.clone(), pos: 4 }
+                let code = verity.core.mtproto_tl.tl_i32(mut r2)
+                let emsg = verity.core.mtproto_tl.tl_str(mut r2)
+                return RpcReply { found: true, ok: false, error_code: code, error_msg: owned(emsg) }
+            }
+        }
+        return RpcReply { found: true, ok: true, result: res }
+    }
+    if ctor == 0x2144ca19 {
+        let code = verity.core.mtproto_tl.tl_i32(mut r)
+        let emsg = verity.core.mtproto_tl.tl_str(mut r)
+        return RpcReply { found: true, ok: false, error_code: code, error_msg: owned(emsg) }
+    }
+    if ctor == 0x73f1f8dc {
+        let count = verity.core.mtproto_tl.tl_u32(mut r).to_u64()
+        let i: u64 = 0
+        while i < count {
+            let _msg_id = verity.core.mtproto_tl.tl_i64(mut r)
+            let _seqno = verity.core.mtproto_tl.tl_i32(mut r)
+            let size = verity.core.mtproto_tl.tl_i32(mut r).to_u64()
+            let sub = slice_vec(body.clone(), r.pos, r.pos + size)
+            r.pos = r.pos + size
+            let rep = unwrap_result(sub, mid)
+            if rep.found { return rep }
+            i = i + 1
+        }
+    }
+    RpcReply {}
+}
+
+fn migrate_dc(mut c: Client, dc: i32) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let popped: Option<std.os.Fd> = try { Option.Some(c.fd.pop_linear()?) } catch { _ => Option.None }
+    match popped {
+        .Some(old) => std.sys.Net.close_quiet(move old),
+        .None => {}
+    }
+    let fd = client_connect_dc(dc) ?? return false
+    let key = verity.core.mtproto.generate_auth_key_dc(fd, dc) ?? {
+        std.sys.Net.close_quiet(fd)
+        return false
+    }
+    c.fd.push(fd)
+    c.session.auth_key = key.data
+    c.session.salt = key.salt
+    c.session.time_offset = key.time_offset
+    c.session.dc_id = dc
+    let _ = save_session(c.path.clone(), c.session.clone())
+    true
+}
+
+fn migrate_target(message: str) -> i32 {
+    // PHONE_MIGRATE_4 / NETWORK_MIGRATE_1 -> 4 / 1
+    if !message.starts_with("PHONE_MIGRATE_") && !message.starts_with("NETWORK_MIGRATE_") { return 0 }
+    let idx = try { message.rfind("_")? } catch { _ => return 0 }
+    let tail = message[idx + 1..message.len()]
+    let out: i32 = 0
+    let i: u64 = 0
+    while i < tail.len() {
+        let ch = tail.byte(i)
+        if ch < 48 || ch > 57 { return 0 }
+        out = out * 10 + (ch - 48).to_i32()
+        i = i + 1
+    }
+    out
+}
+
+/// Send one RPC request and return the result body (None on rpc_error,
+/// disconnect or no matching response). Handles bad_server_salt retries and
+/// PHONE_MIGRATE_x redirects.
+pub fn rpc(mut c: Client, body: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let attempt: u64 = 0
+    while attempt < 5 {
+        attempt = attempt + 1
+        let mid = next_msg_id(c.session, c.last_msg_id)
+        c.last_msg_id = mid
+        let seq = c.seq_no + 1
+        c.seq_no = c.seq_no + 2
+        let wrapped = init_wrap(c.api_id, body.clone())
+        let payload = verity.core.mtproto_msg.encrypt_message(c.session.auth_key.clone(), c.session.salt, c.session.session_id, mid, seq, wrapped)
+        if !verity.core.mtproto.conn_send(c.fd[0], payload) { return Option.None }
+        let tries: u64 = 0
+        let retry = false
+        while tries < 40 && !retry {
+            tries = tries + 1
+            let frame = verity.core.mtproto.conn_recv_frame(c.fd[0]) ?? return Option.None
+            let msg = match verity.core.mtproto_msg.decrypt_message(c.session.auth_key.clone(), frame) {
+                .Some(m) => m,
+                .None => continue,
+            }
+            let r = verity.core.mtproto_tl.TlRd { buf: msg.body.clone(), pos: 0 }
+            let ctor = verity.core.mtproto_tl.tl_u32(mut r)
+            if ctor == 0xedab447b {
+                // bad_server_salt#edab447b bad_msg_id:long bad_msg_seq:int error_code:int new_salt:long
+                let _bad_id = verity.core.mtproto_tl.tl_i64(mut r)
+                let _bad_seq = verity.core.mtproto_tl.tl_i32(mut r)
+                let _err = verity.core.mtproto_tl.tl_i32(mut r)
+                let new_salt = verity.core.mtproto_tl.tl_i64(mut r)
+                c.session.salt = new_salt
+                let _ = save_session(c.path.clone(), c.session.clone())
+                retry = true
+                continue
+            }
+            let rep = unwrap_result(msg.body.clone(), mid)
+            if rep.found {
+                if rep.ok { return Option.Some(ungzip_wrapped(rep.result)) }
+                let dc = migrate_target(rep.error_msg.clone())
+                if dc > 0 && dc != c.session.dc_id {
+                    if migrate_dc(mut c, dc) {
+                        retry = true
+                        continue
+                    }
+                }
+                return Option.None
+            }
+        }
+        if !retry { return Option.None }
+    }
+    Option.None
+}
+
+pub fn self_user(mut c: Client) -> Option<verity.core.mtproto_tl.TlUser> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    match rpc(mut c, verity.core.mtproto_tl.build_users_get_self()) {
+        .Some(body) => {
+            let u = verity.core.mtproto_tl.parse_users_first(body)
+            if u.id != 0 { Option.Some(u) } else { Option.None }
+        }
+        .None => Option.None,
+    }
+}
+
+pub fn is_authorized(mut c: Client) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    // updates.getState is a cheap authorized-only call
+    match rpc(mut c, verity.core.mtproto_updates.build_get_state()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn clear_chat(mut c: Client, user_id: i64, access_hash: i64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    match rpc(mut c, verity.core.mtproto_tl.build_delete_history(user_id, access_hash)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub struct Challenge {
+    pub ok: bool = false
+    pub phone_code_hash: str = ""
+    pub next_type: str = ""
+}
+
+pub fn send_code(mut c: Client, phone: str, api_id: i32, api_hash: str) -> Challenge needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let body = verity.core.mtproto_tl.build_send_code(phone, api_id, api_hash)
+    match rpc(mut c, body) {
+        .Some(result) => {
+            let sc = verity.core.mtproto_tl.parse_sent_code(result)
+            Challenge { ok: sc.ok, phone_code_hash: sc.phone_code_hash, next_type: sc.next_type }
+        }
+        .None => Challenge {},
+    }
+}
+
+pub struct SignedIn {
+    pub ok: bool = false
+    pub user_id: i64 = 0
+    pub access_hash: i64 = 0
+    pub first_name: str = ""
+}
+
+pub fn sign_in(mut c: Client, phone: str, phone_code_hash: str, code: str) -> SignedIn needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let body = verity.core.mtproto_tl.build_sign_in(phone, phone_code_hash, code)
+    match rpc(mut c, body) {
+        .Some(result) => {
+            let a = verity.core.mtproto_tl.parse_authorization(result)
+            if a.ok {
+                c.session.user_id = a.user_id
+                c.session.access_hash = a.access_hash
+            }
+            SignedIn { ok: a.ok, user_id: a.user_id, access_hash: a.access_hash, first_name: a.first_name }
+        }
+        .None => SignedIn {},
+    }
+}
+
+/// Resolve a @username to its user peer (peerUser) and access hash.
+pub fn resolve_username(mut c: Client, username: str) -> Option<verity.core.mtproto_tl.ResolvedPeer> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let body = verity.core.mtproto_tl.build_resolve_username(username)
+    match rpc(mut c, body) {
+        .Some(result) => verity.core.mtproto_tl.parse_resolved_peer(result),
+        .None => Option.None,
+    }
+}
+
+pub fn random_i64() -> i64 needs { std.sys.Process, std.sys.Clock } {
+    let rb = verity.core.mtproto.random_bytes(8)
+    let rid: u64 = 0
+    let i: u64 = 0
+    while i < 8 { rid = rid | (rb[i].to_u64() << (i * 8)); i = i + 1 }
+    rid.to_i64()
+}
+
+fn gunzip(move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 18 { return data }
+    let body = slice_vec(data.clone(), 10, data.len() - 8)
+    match try std.compress.deflate.inflate_raw(body, 8 * 1024 * 1024) {
+        .Ok(v) => v,
+        .Err(_) => data,
+    }
+}
+
+fn ungzip_wrapped(move body: Vec<u8>) -> Vec<u8> {
+    if body.len() < 8 { return body }
+    let first = body[0].to_u32() | (body[1].to_u32() << 8) | (body[2].to_u32() << 16) | (body[3].to_u32() << 24)
+    if first != 0x3072cfa1 { return body }
+    let r = verity.core.mtproto_tl.TlRd { buf: body.clone(), pos: 4 }
+    let packed = verity.core.mtproto_tl.tl_bytes(mut r)
+    gunzip(packed)
+}
+
+pub fn get_password_info(mut c: Client) -> Option<verity.core.mtproto_srp.PasswordInfo> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    match rpc(mut c, verity.core.mtproto_srp.build_account_get_password()) {
+        .Some(body) => {
+            let plain = ungzip_wrapped(body)
+            Option.Some(verity.core.mtproto_srp.parse_password(plain))
+        }
+        .None => Option.None,
+    }
+}
+
+/// Complete a login that needs the account's 2FA password.
+pub fn check_password(mut c: Client, password: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let info = match get_password_info(mut c) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if !info.ok || !info.has_password { return false }
+    let a = verity.core.mtproto.random_bytes(256)
+    let pair = verity.core.mtproto_srp.calculate_2fa(password, info.clone(), a)
+    match rpc(mut c, verity.core.mtproto_srp.build_check_password(info.srp_id, pair.1, pair.0)) {
+        .Some(result) => {
+            let a = verity.core.mtproto_tl.parse_authorization(result)
+            if a.ok {
+                c.session.user_id = a.user_id
+                c.session.access_hash = a.access_hash
+            }
+            a.ok
+        }
+        .None => false,
+    }
+}
+
+pub fn send_message(mut c: Client, user_id: i64, access_hash: i64, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let rid = random_i64()
+    match rpc(mut c, verity.core.mtproto_tl.build_send_message(user_id, access_hash, text, rid)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn set_typing(mut c: Client, user_id: i64, access_hash: i64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    match rpc(mut c, verity.core.mtproto_tl.build_set_typing(user_id, access_hash)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn set_online(mut c: Client, online: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    match rpc(mut c, verity.core.mtproto_tl.build_update_status(!online)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn history(mut c: Client, user_id: i64, access_hash: i64, limit: i32) -> Vec<verity.core.mtproto_tl.HistoryMessage> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let body = verity.core.mtproto_tl.build_get_history(user_id, access_hash, 0, 0, 0, limit, 0, 0, 0i64)
+    match rpc(mut c, body) {
+        .Some(result) => verity.core.mtproto_tl.parse_history(result),
+        .None => Vec.new<verity.core.mtproto_tl.HistoryMessage>(),
+    }
+}
+
+pub fn send_reaction(mut c: Client, user_id: i64, access_hash: i64, msg_id: i32, emoticon: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    match rpc(mut c, verity.core.mtproto_tl.build_send_reaction(user_id, access_hash, msg_id, emoticon)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn file_leaf(path: str) -> str {
+    let idx: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 { idx = i + 1 }
+        i = i + 1
+    }
+    let b = std.bytes.Bytes.new()
+    let j: u64 = idx
+    while j < path.len() { b.push_byte(path.byte(j)); j = j + 1 }
+    b.to_str() ?? "file.bin"
+}
+
+/// Upload a local file via upload.saveBigFilePart and send it with
+/// messages.sendMedia (inputMediaUploadedDocument + filename attribute).
+pub fn send_file(mut c: Client, user_id: i64, access_hash: i64, path: str, caption: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => return false }
+    let file_id = random_i64()
+    let chunk: u64 = 512 * 1024
+    let total: u64 = if data.len() == 0 { 1 } else { (data.len() + chunk - 1) / chunk }
+    let i: u64 = 0
+    while i < total {
+        let from = i * chunk
+        let to = if from + chunk > data.len() { data.len() } else { from + chunk }
+        let part = Vec.new<u8>()
+        let k: u64 = from
+        while k < to { part.push(data[k]); k = k + 1 }
+        let body = verity.core.mtproto_tl.build_save_big_file_part(file_id, i.to_i32(), total.to_i32(), part)
+        match rpc(mut c, body) {
+            .Some(_) => {}
+            .None => return false,
+        }
+        i = i + 1
+    }
+    let name = file_leaf(path)
+    let rid = random_i64()
+    match rpc(mut c, verity.core.mtproto_tl.build_send_file(user_id, access_hash, file_id, total.to_i32(), name, "application/octet-stream", caption, rid)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}

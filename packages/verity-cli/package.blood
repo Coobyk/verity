@@ -1,0 +1,11 @@
+Package {
+    name: "verity.cli"
+    version: "0.1.0"
+    entry: "verity.cli.main"
+    deps: [
+        Dep { name: "verity.core", source: .Path { path: "../verity-core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env, .Db, .Tty] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

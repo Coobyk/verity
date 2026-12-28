@@ -1,0 +1,643 @@
+namespace verity.core.mtproto
+
+// Minimal MTProto 2.0 client: abridged TCP transport, DH authorization-key
+// exchange, MTProto 2.0 message encryption, and the TL calls Verity needs.
+
+const DC2_HOST: str = "149.154.167.50"
+const DC_PORT: u16 = 443
+
+struct Rd {
+    pub buf: Vec<u8> = Vec.new<u8>()
+    pub pos: u64 = 0
+}
+
+fn rd_u8(mut r: Rd) -> u8 {
+    if r.pos >= r.buf.len() { return 0 }
+    let v = r.buf[r.pos]
+    r.pos = r.pos + 1
+    v
+}
+
+fn rd_u32(mut r: Rd) -> u32 {
+    let b0 = rd_u8(mut r).to_u32()
+    let b1 = rd_u8(mut r).to_u32()
+    let b2 = rd_u8(mut r).to_u32()
+    let b3 = rd_u8(mut r).to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn rd_i32(mut r: Rd) -> i32 {
+    rd_u32(mut r).to_i32()
+}
+
+fn rd_u64(mut r: Rd) -> u64 {
+    let lo = rd_u32(mut r).to_u64()
+    let hi = rd_u32(mut r).to_u64()
+    lo | (hi << 32)
+}
+
+fn rd_i64(mut r: Rd) -> i64 {
+    rd_u64(mut r).to_i64()
+}
+
+fn rd_n(mut r: Rd, n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n {
+        out.push(rd_u8(mut r))
+        i = i + 1
+    }
+    out
+}
+
+fn rd_tl_bytes(mut r: Rd) -> Vec<u8> {
+    let l = rd_u8(mut r).to_u64()
+    let len = if l == 254 {
+        let a = rd_u8(mut r).to_u64()
+        let b = rd_u8(mut r).to_u64()
+        let c = rd_u8(mut r).to_u64()
+        a | (b << 8) | (c << 16)
+    } else {
+        l
+    }
+    let prefix: u64 = if l == 254 { 4 } else { 1 }
+    let v = rd_n(mut r, len)
+    let pad = (4 - ((len + prefix) % 4)) % 4
+    let i: u64 = 0
+    while i < pad {
+        let _ = rd_u8(mut r)
+        i = i + 1
+    }
+    v
+}
+
+fn rd_vec_i64(mut r: Rd) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let n = rd_u32(mut r).to_u64()
+    let i: u64 = 0
+    while i < n {
+        out.push(rd_i64(mut r))
+        i = i + 1
+    }
+    out
+}
+
+fn w_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+fn w_i64(mut b: std.bytes.Bytes, v: i64) {
+    b.push_u64_le(v.to_u64())
+}
+
+fn w_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+fn w_bytes(mut b: std.bytes.Bytes, v: Vec<u8>) {
+    if v.len() < 254 {
+        b.push_byte(v.len().to_u8())
+        b.push_bytes(v.view_of())
+        let pad = (4 - ((v.len() + 1) % 4)) % 4
+        let i: u64 = 0
+        while i < pad { b.push_byte(0); i = i + 1 }
+    } else {
+        b.push_byte(254)
+        b.push_byte((v.len() & 0xFF).to_u8())
+        b.push_byte(((v.len() >> 8) & 0xFF).to_u8())
+        b.push_byte(((v.len() >> 16) & 0xFF).to_u8())
+        b.push_bytes(v.view_of())
+        let pad = (4 - ((v.len() + 4) % 4)) % 4
+        let i: u64 = 0
+        while i < pad { b.push_byte(0); i = i + 1 }
+    }
+}
+
+fn w_raw(mut b: std.bytes.Bytes, v: Vec<u8>) {
+    b.push_bytes(v.view_of())
+}
+
+fn bytes_of(move b: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- transport (abridged TCP) ------------------------------------------
+
+fn conn_connect(host: str, port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(a) => a,
+        .Err(_) => return Option.None,
+    }
+    let fd = match try std.sys.Net.connect(addr, Option.None) {
+        .Ok(f) => f,
+        .Err(_) => return Option.None,
+    }
+    let hi = std.bytes.Bytes.new()
+    hi.push_byte(0xef)
+    match try std.sys.Net.send(fd, hi.view_of()) {
+        .Ok(_) => Option.Some(fd),
+        .Err(_) => {
+            std.sys.Net.close_quiet(fd)
+            Option.None
+        }
+    }
+}
+
+fn conn_send(fd: std.os.Fd, payload: Vec<u8>) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let words = payload.len() / 4
+    if words < 127 {
+        out.push_byte(words.to_u8())
+    } else {
+        out.push_byte(0x7f)
+        out.push_byte((words & 0xff).to_u8())
+        out.push_byte(((words >> 8) & 0xff).to_u8())
+        out.push_byte(((words >> 16) & 0xff).to_u8())
+    }
+    out.push_bytes(payload.view_of())
+    try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+}
+
+fn conn_recv_frame(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 1 {
+        let got = try { std.sys.Net.recv(fd, mut buf)? } catch { _ => return Option.None }
+        if got == 0 { return Option.None }
+    }
+    let hdr: u64 = if buf.view_of()[0] == 0x7f { 4 } else { 1 }
+    while buf.len() < hdr {
+        let got = try { std.sys.Net.recv(fd, mut buf)? } catch { _ => return Option.None }
+        if got == 0 { return Option.None }
+    }
+    let words: u64 = if hdr == 1 {
+        buf.view_of()[0].to_u64()
+    } else {
+        let v = buf.view_of()
+        v[1].to_u64() | (v[2].to_u64() << 8) | (v[3].to_u64() << 16)
+    }
+    let total = hdr + words * 4
+    while buf.len() < total {
+        let got = try { std.sys.Net.recv(fd, mut buf)? } catch { _ => return Option.None }
+        if got == 0 { return Option.None }
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = hdr
+    while i < total {
+        out.push(buf.view_of()[i])
+        i = i + 1
+    }
+    Option.Some(out)
+}
+
+fn now_secs() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000_000).to_u64()
+}
+
+fn next_msg_id() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns().to_u64()
+    let secs = ns / 1_000_000_000
+    let frac = (ns % 1_000_000_000) / 1000
+    ((secs << 32) | ((frac & 0x3FFFFFFF) << 2)) & 0xFFFFFFFFFFFFFFFC
+}
+
+// --- hex + bigint helpers ------------------------------------------------
+
+fn hex_digit(v: u64) -> str {
+    if v < 10 { std.text.from_scalar((48 + v).to_u32()) } else { std.text.from_scalar((87 + v).to_u32()) }
+}
+
+fn hexval(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_u64() }
+    0
+}
+
+fn hex_of_bytes(b: Vec<u8>) -> str {
+    let out = "".clone()
+    for x in b {
+        out.push(hex_digit(x.to_u64() / 16))
+        out.push(hex_digit(x.to_u64() % 16))
+    }
+    out
+}
+
+fn bytes_to_bigint(b: Vec<u8>) -> std.bigint.BigInt {
+    match try std.bigint.BigInt.parse_radix(hex_of_bytes(b), 16) {
+        .Ok(x) => x,
+        .Err(_) => std.bigint.BigInt.zero(),
+    }
+}
+
+fn bigint_to_bytes(x: std.bigint.BigInt, width: u64) -> Vec<u8> {
+    let hex = std.bigint.BigInt.to_str_radix(x, 16)
+    let out = Vec.new<u8>()
+    let i: u64 = if hex.len() % 2 == 1 { 1 } else { 0 }
+    if i == 1 {
+        out.push(hexval(hex.byte(0)).to_u8())
+    }
+    let j: u64 = i
+    while j + 1 < hex.len() {
+        out.push((hexval(hex.byte(j)) * 16 + hexval(hex.byte(j + 1))).to_u8())
+        j = j + 2
+    }
+    if out.len() < width {
+        let padded = Vec.new<u8>()
+        let pad = width - out.len()
+        let k: u64 = 0
+        while k < pad { padded.push(0); k = k + 1 }
+        for v in out { padded.push(v) }
+        return padded
+    }
+    if out.len() > width {
+        let start = out.len() - width
+        let trimmed = Vec.new<u8>()
+        let k: u64 = start
+        while k < out.len() { trimmed.push(out[k]); k = k + 1 }
+        return trimmed
+    }
+    out
+}
+
+fn bigint_modpow(base: std.bigint.BigInt, exp: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let result = std.bigint.BigInt.one()
+    let b0 = std.bigint.BigInt.rem(base, m) ?? std.bigint.BigInt.zero()
+    let e = exp.clone()
+    while std.bigint.BigInt.is_pos(e) {
+        let one = std.bigint.BigInt.one()
+        let bit = std.bigint.BigInt.bit_and(e, one)
+        if std.bigint.BigInt.is_pos(bit) || std.bigint.BigInt.is_neg(bit) {
+            let prod = std.bigint.BigInt.mul(result, b0)
+            result = std.bigint.BigInt.rem(prod, m) ?? std.bigint.BigInt.zero()
+        }
+        let sq = std.bigint.BigInt.mul(b0, b0)
+        b0 = std.bigint.BigInt.rem(sq, m) ?? std.bigint.BigInt.zero()
+        e = std.bigint.BigInt.shr(e, 1)
+    }
+    result
+}
+
+// --- randomness ---------------------------------------------------------
+
+fn fill_fallback(n: u64) -> Vec<u8> needs { std.sys.Clock } {
+    let out = Vec.new<u8>()
+    let seed = std.time.wall_ns().to_u64()
+    let i: u64 = 0
+    while i < n {
+        out.push(((seed >> ((i % 8) * 8)) & 0xFF).to_u8() ^ (i * 37).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } {
+    let script = "head -c $n /dev/urandom | base64 -w0"
+    match verity.core.exec.capture_cmd("sh", ["-c", script].to_vec()) {
+        .Some(c) => {
+            let text = c.stdout.trim()
+            match try std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), std.enc.Base64.Standard) {
+                .Ok(v) => {
+                    if v.len() >= n {
+                        let out = Vec.new<u8>()
+                        let i: u64 = 0
+                        while i < n { out.push(v[i]); i = i + 1 }
+                        out
+                    } else { fill_fallback(n) }
+                }
+                .Err(_) => fill_fallback(n),
+            }
+        }
+        .None => fill_fallback(n),
+    }
+}
+
+// --- RSA (hashed, padded) ------------------------------------------------
+
+const RSA_E: u64 = 65537
+
+fn hex_to_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if s.len() % 2 == 1 {
+        out.push(hexval(s.byte(0)).to_u8())
+    }
+    let j: u64 = if s.len() % 2 == 1 { 1 } else { 0 }
+    while j + 1 < s.len() {
+        out.push((hexval(s.byte(j)) * 16 + hexval(s.byte(j + 1))).to_u8())
+        j = j + 2
+    }
+    out
+}
+
+pub fn rsa_encrypt_hashed(data: Vec<u8>, modulus_dec: str, rand: Vec<u8>) -> Option<Vec<u8>> {
+    if data.len() > 144 { return Option.None }
+    let n = bytes_to_bigint(hex_to_bytes(std.bigint.BigInt.to_str_radix(std.bigint.BigInt.parse(modulus_dec) ?? std.bigint.BigInt.one(), 16)))
+    let e_big = std.bigint.BigInt.from_u64(RSA_E)
+    let pad = 192 - data.len()
+    let dwp = Vec.new<u8>()
+    for b in data { dwp.push(b) }
+    let i: u64 = 0
+    while i < pad { dwp.push(rand[i]); i = i + 1 }
+    let rev = Vec.new<u8>()
+    let j: u64 = 0
+    while j < dwp.len() { rev.push(dwp[dwp.len() - 1 - j]); j = j + 1 }
+    let temp_key = Vec.new<u8>()
+    let j2: u64 = 0
+    while j2 < 32 { temp_key.push(rand[192 + j2]); j2 = j2 + 1 }
+    let hs = std.bytes.Bytes.new()
+    hs.push_bytes(temp_key.view_of())
+    hs.push_bytes(dwp.view_of())
+    let h = std.crypto.sha256(bytes_of(move hs))
+    let dwh = std.bytes.Bytes.new()
+    dwh.push_bytes(rev.view_of())
+    for x in h { dwh.push_byte(x) }
+    let zero_iv = Vec.new<u8>()
+    let z: u64 = 0
+    while z < 32 { zero_iv.push(0); z = z + 1 }
+    let aes_enc = verity.core.aes.ige_encrypt(bytes_of(move dwh), temp_key.clone(), zero_iv)
+    let h2 = std.crypto.sha256(aes_enc)
+    let kae = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < 32 { kae.push_byte(temp_key[k] ^ h2[k]); k = k + 1 }
+    kae.push_bytes(aes_enc.view_of())
+    let payload = bytes_to_bigint(bytes_of(move kae))
+    let enc = bigint_modpow(payload, e_big, n)
+    Option.Some(bigint_to_bytes(enc, 256))
+}
+
+// --- factorization -------------------------------------------------------
+
+fn gcd(a0: u64, b0: u64) -> u64 {
+    let a = a0
+    let b = b0
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+fn mulmod(a: u64, b: u64, m: u64) -> u64 {
+    let res: u64 = 0
+    let x = a % m
+    let y = b
+    while y > 0 {
+        if (y & 1) == 1 { res = (res + x) % m }
+        x = (x + x) % m
+        y = y >> 1
+    }
+    res
+}
+
+fn pollard(n: u64) -> u64 {
+    if n % 2 == 0 { return 2 }
+    let c: u64 = 1
+    while c < 20 {
+        let x = 2
+        let y = 2
+        let d: u64 = 1
+        while d == 1 {
+            x = (mulmod(x, x, n) + c) % n
+            y = (mulmod(y, y, n) + c) % n
+            y = (mulmod(y, y, n) + c) % n
+            let diff = if x > y { x - y } else { y - x }
+            d = gcd(diff, n)
+        }
+        if d != n { return d }
+        c = c + 1
+    }
+    0
+}
+
+fn factorize(pq: u64) -> (u64, u64) {
+    let i: u64 = 2
+    while i < 1000 {
+        if pq % i == 0 { return (i, pq / i) }
+        i = i + 1
+    }
+    let d = pollard(pq)
+    if d == 0 { return (0, 0) }
+    (d, pq / d)
+}
+
+fn u64_be_bytes(x: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: i64 = 7
+    while i >= 0 {
+        out.push(((x >> (i.to_u64() * 8)) & 0xFF).to_u8())
+        i = i - 1
+    }
+    out
+}
+
+fn min_be_bytes(x: u64) -> Vec<u8> {
+    let all = u64_be_bytes(x)
+    let start: u64 = 0
+    let idx: u64 = 0
+    while idx < 8 {
+        if all[idx] != 0 { start = idx; break }
+        idx = idx + 1
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = start
+    while i < 8 { out.push(all[i]); i = i + 1 }
+    if out.len() == 0 { out.push(0) }
+    out
+}
+
+fn bigint_min_bytes(x: std.bigint.BigInt) -> Vec<u8> {
+    let all = bigint_to_bytes(x, 256)
+    let start: u64 = 0
+    let idx: u64 = 0
+    while idx < all.len() {
+        if all[idx] != 0 { start = idx; break }
+        idx = idx + 1
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = start
+    while i < all.len() { out.push(all[i]); i = i + 1 }
+    if out.len() == 0 { out.push(0) }
+    out
+}
+
+fn plain_send(fd: std.os.Fd, body: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let m = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 16 { m.push_byte(0); i = i + 1 }
+    m.push_u32_le(body.len().to_u32())
+    m.push_bytes(body.view_of())
+    conn_send(fd, bytes_of(move m))
+}
+
+fn plain_recv(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let frame = match conn_recv_frame(fd) {
+        .Some(f) => f,
+        .None => return Option.None,
+    }
+    if frame.len() < 24 { return Option.None }
+    let out = Vec.new<u8>()
+    let i: u64 = 20
+    while i < frame.len() { out.push(frame[i]); i = i + 1 }
+    Option.Some(out)
+}
+
+pub struct AuthKey {
+    pub data: Vec<u8> = Vec.new<u8>()
+    pub salt: i64 = 0
+    pub time_offset: i32 = 0
+}
+
+fn eq_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn sub_vec(v: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = from
+    while i < to { out.push(v[i]); i = i + 1 }
+    out
+}
+
+fn sub_sha20(v: [u8; 20], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = from
+    while i < to { out.push(v[i]); i = i + 1 }
+    out
+}
+
+fn salt_from_nonces(new_nonce: Vec<u8>, server_nonce: Vec<u8>) -> i64 {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 8 { out.push(new_nonce[i] ^ server_nonce[i]); i = i + 1 }
+    let lo = out[0].to_u64() | (out[1].to_u64() << 8) | (out[2].to_u64() << 16) | (out[3].to_u64() << 24)
+    let hi = out[4].to_u64() | (out[5].to_u64() << 8) | (out[6].to_u64() << 16) | (out[7].to_u64() << 24)
+    (lo | (hi << 32)).to_i64()
+}
+
+// --- DH authorization-key exchange ---------------------------------------
+
+const RSA_N: str = "29379598170669337022986177149456128565388431120058863768162556424047512191330847455146576344487764408661701890505066208632169112269581063774293102577308490531282748465986139880977280302242772832972539403531316010870401287642763009136156734339538042419388722777357134487746169093539093850251243897188928735903389451772730245253062963384108812842079887538976360465290946139638691491496062099570836476454855996319192747663615955633778034897140982517446405334423701359108810182097749467210509584293428076654573384828809574217079944388301239431309115013843331317877374435868468779972014486325557807783825502498215169806323"
+
+pub fn generate_auth_key(fd: std.os.Fd) -> Option<AuthKey> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    generate_auth_key_dc(fd, 2)
+}
+
+pub fn generate_auth_key_dc(fd: std.os.Fd, dc: i32) -> Option<AuthKey> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let nonce = random_bytes(16)
+    let b1 = std.bytes.Bytes.new()
+    w_u32(mut b1, 0xbe7e8ef1)
+    w_raw(mut b1, nonce.clone())
+    if !plain_send(fd, bytes_of(move b1)) { return Option.None }
+    let body1 = plain_recv(fd) ?? return Option.None
+    let r1 = Rd { buf: body1, pos: 0 }
+    if rd_u32(mut r1) != 0x05162463 { return Option.None }
+    let rnonce = rd_n(mut r1, 16)
+    if !eq_bytes(rnonce, nonce.clone()) { return Option.None }
+    let server_nonce = rd_n(mut r1, 16)
+    let pq_bytes = rd_tl_bytes(mut r1)
+    if pq_bytes.len() != 8 { return Option.None }
+    let pq: u64 = pq_bytes[0].to_u64() << 56 | pq_bytes[1].to_u64() << 48 | pq_bytes[2].to_u64() << 40 | pq_bytes[3].to_u64() << 32 | pq_bytes[4].to_u64() << 24 | pq_bytes[5].to_u64() << 16 | pq_bytes[6].to_u64() << 8 | pq_bytes[7].to_u64()
+    let pair = factorize(pq)
+    if pair.0 == 0 || pair.1 == 0 { return Option.None }
+    let p = pair.0
+    let q = pair.1
+    let new_nonce = random_bytes(32)
+    let inner = std.bytes.Bytes.new()
+    w_u32(mut inner, 0xa9f55f95)
+    w_bytes(mut inner, pq_bytes)
+    w_bytes(mut inner, min_be_bytes(p))
+    w_bytes(mut inner, min_be_bytes(q))
+    w_raw(mut inner, nonce.clone())
+    w_raw(mut inner, server_nonce.clone())
+    w_raw(mut inner, new_nonce.clone())
+    w_i32(mut inner, dc)
+    let cipher = rsa_encrypt_hashed(bytes_of(move inner), RSA_N.clone(), random_bytes(224)) ?? return Option.None
+    let b2 = std.bytes.Bytes.new()
+    w_u32(mut b2, 0xd712e4be)
+    w_raw(mut b2, nonce.clone())
+    w_raw(mut b2, server_nonce.clone())
+    w_bytes(mut b2, min_be_bytes(p))
+    w_bytes(mut b2, min_be_bytes(q))
+    w_i64(mut b2, -3414540481677951611i64)
+    w_bytes(mut b2, cipher)
+    if !plain_send(fd, bytes_of(move b2)) { return Option.None }
+    let body2 = plain_recv(fd) ?? return Option.None
+    let r2 = Rd { buf: body2, pos: 0 }
+    if rd_u32(mut r2) != 0xd0e8075c { return Option.None }
+    let n2 = rd_n(mut r2, 16)
+    if !eq_bytes(n2, nonce.clone()) { return Option.None }
+    let sn2 = rd_n(mut r2, 16)
+    if !eq_bytes(sn2, server_nonce.clone()) { return Option.None }
+    let enc_ans = rd_tl_bytes(mut r2)
+    let kd = verity.core.aes.key_data_from_nonce(server_nonce.clone(), new_nonce.clone())
+    let plain = verity.core.aes.ige_decrypt(enc_ans, kd.0, kd.1)
+    if plain.len() < 40 { return Option.None }
+    let r3 = Rd { buf: plain.clone(), pos: 20 }
+    if rd_u32(mut r3) != 0xb5890dba { return Option.None }
+    let n3 = rd_n(mut r3, 16)
+    if !eq_bytes(n3, nonce.clone()) { return Option.None }
+    let sn3 = rd_n(mut r3, 16)
+    if !eq_bytes(sn3, server_nonce.clone()) { return Option.None }
+    let g = rd_i32(mut r3)
+    let dh_prime = rd_tl_bytes(mut r3)
+    let g_a = rd_tl_bytes(mut r3)
+    let server_time = rd_i32(mut r3)
+    let inner_end = r3.pos
+    let want = std.crypto.sha1(sub_vec(plain.clone(), 20, inner_end))
+    if !eq_bytes(sub_sha20(want, 0, 20), sub_vec(plain.clone(), 0, 20)) { return Option.None }
+    let p_big = bytes_to_bigint(dh_prime)
+    let ga_big = bytes_to_bigint(g_a)
+    let g_big = std.bigint.BigInt.from_u64(g.to_u64())
+    let b_big = bytes_to_bigint(random_bytes(256))
+    let gb_big = bigint_modpow(g_big, b_big.clone(), p_big.clone())
+    let gab_big = bigint_modpow(ga_big, b_big.clone(), p_big.clone())
+    let auth_key = bigint_to_bytes(gab_big, 256)
+    let gb_bytes = bigint_min_bytes(gb_big)
+    let cdi = std.bytes.Bytes.new()
+    w_u32(mut cdi, 0x6643b654)
+    w_raw(mut cdi, nonce.clone())
+    w_raw(mut cdi, server_nonce.clone())
+    w_i64(mut cdi, 0)
+    w_bytes(mut cdi, gb_bytes)
+    let cdi_bytes = bytes_of(move cdi)
+    let cdi_hash = std.crypto.sha1(cdi_bytes)
+    let payload = std.bytes.Bytes.new()
+    for x in cdi_hash { payload.push_byte(x) }
+    payload.push_bytes(cdi_bytes.view_of())
+    let pad = (16 - (payload.len() % 16)) % 16
+    let pi: u64 = 0
+    while pi < pad { payload.push_byte(0); pi = pi + 1 }
+    let enc2 = verity.core.aes.ige_encrypt(bytes_of(move payload), kd.0, kd.1)
+    let b3 = std.bytes.Bytes.new()
+    w_u32(mut b3, 0xf5045f1f)
+    w_raw(mut b3, nonce.clone())
+    w_raw(mut b3, server_nonce.clone())
+    w_bytes(mut b3, enc2)
+    if !plain_send(fd, bytes_of(move b3)) { return Option.None }
+    let body3 = plain_recv(fd) ?? return Option.None
+    let r4 = Rd { buf: body3, pos: 0 }
+    if rd_u32(mut r4) != 0x3bcbf734 { return Option.None }
+    let n4 = rd_n(mut r4, 16)
+    if !eq_bytes(n4, nonce.clone()) { return Option.None }
+    let sn4 = rd_n(mut r4, 16)
+    if !eq_bytes(sn4, server_nonce.clone()) { return Option.None }
+    let nh = rd_n(mut r4, 16)
+    let ak_sha = std.crypto.sha1(auth_key.clone())
+    let hb = std.bytes.Bytes.new()
+    hb.push_bytes(new_nonce.view_of())
+    hb.push_byte(1)
+    hb.push_bytes(sub_sha20(ak_sha, 0, 8).view_of())
+    let nh_full = std.crypto.sha1(bytes_of(move hb))
+    if !eq_bytes(sub_sha20(nh_full, 4, 20), nh) { return Option.None }
+    let salt = salt_from_nonces(new_nonce.clone(), server_nonce.clone())
+    Option.Some(AuthKey { data: auth_key, salt: salt, time_offset: server_time - now_secs().to_i32() })
+}
+
+
+

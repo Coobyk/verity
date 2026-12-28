@@ -1,0 +1,68 @@
+namespace verity.core.exec
+
+pub struct Captured {
+    pub ok: bool,
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn capture(cmd: std.sys.Command) -> Option<Captured> needs { std.sys.Process } {
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try { child.read_stdout_some(mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        if out.len() < 8 * 1024 * 1024 { out.push_bytes(chunk.view_of()) }
+    }
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try { child.read_stderr_some(mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        if err.len() < 1024 * 1024 { err.push_bytes(chunk.view_of()) }
+    }
+    let exit = try { child.close_exit()? } catch { _ => std.sys.Exit.Unknown }
+    if exit is .Unknown { return .None }
+    let ok = match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    let code = match exit {
+        .Code { code } => code.to_i32(),
+        _ => -1,
+    }
+    Option.Some(Captured {
+        ok,
+        code,
+        stdout: out.to_str() ?? "",
+        stderr: err.to_str() ?? "",
+    })
+}
+
+pub fn capture_cmd(program: str, args: Vec<str>) -> Option<Captured> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    capture(cmd)
+}
+
+pub fn run_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    match capture_cmd(program, args) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+}
+
+pub fn remove_file(path: str) needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("-f")
+    args.push(path.clone())
+    let _ = capture_cmd("rm", args)
+}

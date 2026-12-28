@@ -1,0 +1,730 @@
+namespace verity.core.mtproto_tl
+
+// Pure TL (de)serialization for the MTProto API calls Verity needs.
+//
+// Builders return the TL body bytes (u32 LE constructor first) that can be
+// wrapped in an MTProto 2.0 encrypted message. Parsers consume the decrypted
+// TL payload of a reply and are tolerant of unknown/truncated shapes: every
+// read is bounds-checked, and unknown constructors fall back to defaults
+// instead of crashing.
+
+pub struct TlRd {
+    pub buf: Vec<u8> = Vec.new<u8>()
+    pub pos: u64 = 0
+}
+
+fn tl_u8(mut r: TlRd) -> u8 {
+    if r.pos >= r.buf.len() { return 0 }
+    let v = r.buf[r.pos]
+    r.pos = r.pos + 1
+    v
+}
+
+fn tl_u32(mut r: TlRd) -> u32 {
+    let b0 = tl_u8(mut r).to_u32()
+    let b1 = tl_u8(mut r).to_u32()
+    let b2 = tl_u8(mut r).to_u32()
+    let b3 = tl_u8(mut r).to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn tl_i32(mut r: TlRd) -> i32 {
+    tl_u32(mut r).to_i32()
+}
+
+fn tl_i64(mut r: TlRd) -> i64 {
+    let lo = tl_u32(mut r).to_u64()
+    let hi = tl_u32(mut r).to_u64()
+    (lo | (hi << 32)).to_i64()
+}
+
+fn tl_bytes(mut r: TlRd) -> Vec<u8> {
+    let l = tl_u8(mut r).to_u64()
+    let len = if l == 254 {
+        let a = tl_u8(mut r).to_u64()
+        let b = tl_u8(mut r).to_u64()
+        let c = tl_u8(mut r).to_u64()
+        a | (b << 8) | (c << 16)
+    } else {
+        l
+    }
+    let prefix: u64 = if l == 254 { 4 } else { 1 }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < len {
+        out.push(tl_u8(mut r))
+        i = i + 1
+    }
+    let pad = (4 - ((len + prefix) % 4)) % 4
+    let p: u64 = 0
+    while p < pad {
+        let _ = tl_u8(mut r)
+        p = p + 1
+    }
+    out
+}
+
+fn tl_str(mut r: TlRd) -> str {
+    let v = tl_bytes(mut r)
+    match try std.text.from_utf8(v) {
+        .Ok(s) => s,
+        .Err(_) => "".clone(),
+    }
+}
+
+// --- writing helpers ----------------------------------------------------
+
+fn w_str(mut b: std.bytes.Bytes, s: str) {
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(s))
+}
+
+fn w_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v {
+        verity.core.mtproto.w_u32(mut b, 0x997275b5)
+    } else {
+        verity.core.mtproto.w_u32(mut b, 0xbc799737)
+    }
+}
+
+fn w_input_peer_user(mut b: std.bytes.Bytes, user_id: i64, access_hash: i64) {
+    verity.core.mtproto.w_u32(mut b, 0xdde8a54c)
+    verity.core.mtproto.w_i64(mut b, user_id)
+    verity.core.mtproto.w_i64(mut b, access_hash)
+}
+
+// codeSettings#ad253d78 flags:# ... = CodeSettings
+pub fn build_code_settings() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xad253d78)
+    verity.core.mtproto.w_u32(mut b, 0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- builders -----------------------------------------------------------
+
+// auth.sendCode#a677244f phone_number:string api_id:int api_hash:string settings:CodeSettings
+pub fn build_send_code(phone_number: str, api_id: i32, api_hash: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xa677244f)
+    w_str(mut b, phone_number)
+    verity.core.mtproto.w_i32(mut b, api_id)
+    w_str(mut b, api_hash)
+    verity.core.mtproto.w_raw(mut b, build_code_settings())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// auth.signIn#8d52a951 flags:# phone_number:string phone_code_hash:string phone_code:flags.0?string
+pub fn build_sign_in(phone_number: str, phone_code_hash: str, phone_code: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x8d52a951)
+    verity.core.mtproto.w_u32(mut b, 1)
+    w_str(mut b, phone_number)
+    w_str(mut b, phone_code_hash)
+    w_str(mut b, phone_code)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// auth.logOut#3e72ba19 = auth.LoggedOut
+pub fn build_log_out() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x3e72ba19)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// auth.recoverPassword#37096c70 flags:# code:string new_settings:flags.0?account.PasswordInputSettings
+pub fn build_recover_password(code: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x37096c70)
+    verity.core.mtproto.w_u32(mut b, 0)
+    w_str(mut b, code)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// account.updateStatus#6628562c offline:Bool = Bool
+pub fn build_update_status(offline: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x6628562c)
+    w_bool(mut b, offline)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// users.getSelf#2d9d6ce6 = User
+pub fn build_get_self() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x2d9d6ce6)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// messages.sendMessage#fef48f62 flags:# peer:InputPeer message:string random_id:long = Updates
+pub fn build_send_message(user_id: i64, access_hash: i64, text: str, random_id: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xfef48f62)
+    verity.core.mtproto.w_u32(mut b, 0)
+    w_input_peer_user(mut b, user_id, access_hash)
+    w_str(mut b, text)
+    verity.core.mtproto.w_i64(mut b, random_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// messages.setTyping#58943ee2 flags:# peer:InputPeer action:SendMessageAction = Bool
+pub fn build_set_typing(user_id: i64, access_hash: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x58943ee2)
+    verity.core.mtproto.w_u32(mut b, 0)
+    w_input_peer_user(mut b, user_id, access_hash)
+    verity.core.mtproto.w_u32(mut b, 0x16bf744e)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// messages.getHistory#4423e6c5 peer:InputPeer offset_id:int offset_date:int
+// add_offset:int limit:int max_id:int min_id:int hash:long = messages.Messages
+pub fn build_get_history(
+    user_id: i64,
+    access_hash: i64,
+    offset_id: i32,
+    offset_date: i32,
+    add_offset: i32,
+    limit: i32,
+    max_id: i32,
+    min_id: i32,
+    hash: i64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x4423e6c5)
+    w_input_peer_user(mut b, user_id, access_hash)
+    verity.core.mtproto.w_i32(mut b, offset_id)
+    verity.core.mtproto.w_i32(mut b, offset_date)
+    verity.core.mtproto.w_i32(mut b, add_offset)
+    verity.core.mtproto.w_i32(mut b, limit)
+    verity.core.mtproto.w_i32(mut b, max_id)
+    verity.core.mtproto.w_i32(mut b, min_id)
+    verity.core.mtproto.w_i64(mut b, hash)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// contacts.resolveUsername#725afbbc flags:# username:string = contacts.ResolvedPeer
+pub fn build_resolve_username(username: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x725afbbc)
+    verity.core.mtproto.w_u32(mut b, 0)
+    w_str(mut b, username)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- users.getUsers([inputUserSelf]) + messages.deleteHistory -----------
+
+/// users.getUsers#d91a548 with a single inputUserSelf#f7c1b13f.
+pub fn build_users_get_self() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xd91a548)
+    verity.core.mtproto.w_u32(mut b, 1)
+    verity.core.mtproto.w_u32(mut b, 0xf7c1b13f)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+/// Parse the first User out of a `Vector<User>` reply.
+pub fn parse_users_first(bytes: Vec<u8>) -> TlUser {
+    if bytes.len() < 4 { return TlUser {} }
+    let count = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+    if count == 0 { return TlUser {} }
+    let rest = Vec.new<u8>()
+    let i: u64 = 4
+    while i < bytes.len() { rest.push(bytes[i]); i = i + 1 }
+    parse_user(rest)
+}
+
+/// messages.deleteHistory#b08f922a (revoke, peer user, max_id 0 = everything).
+pub fn build_delete_history(user_id: i64, access_hash: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xb08f922a)
+    verity.core.mtproto.w_u32(mut b, 2)  // flags: revoke
+    verity.core.mtproto.w_u32(mut b, 0x59511722)  // inputPeerUser
+    verity.core.mtproto.w_i64(mut b, user_id)
+    verity.core.mtproto.w_i64(mut b, access_hash)
+    verity.core.mtproto.w_i32(mut b, 0)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+// --- reactions + file upload + sendMedia --------------------------------
+
+/// messages.sendReaction with one reactionEmoji.
+pub fn build_send_reaction(user_id: i64, access_hash: i64, msg_id: i32, emoticon: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xd30d78d4)
+    verity.core.mtproto.w_u32(mut b, 1)  // flags: reaction present
+    verity.core.mtproto.w_u32(mut b, 0x59511722)  // inputPeerUser
+    verity.core.mtproto.w_i64(mut b, user_id)
+    verity.core.mtproto.w_i64(mut b, access_hash)
+    verity.core.mtproto.w_i32(mut b, msg_id)
+    verity.core.mtproto.w_u32(mut b, 1)  // vector len
+    verity.core.mtproto.w_u32(mut b, 0x1b2286b8)  // reactionEmoji
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(emoticon))
+    verity.core.mtproto.bytes_of(move b)
+}
+
+pub fn build_save_file_part(file_id: i64, part: i32, bytes: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xb304a621)
+    verity.core.mtproto.w_i64(mut b, file_id)
+    verity.core.mtproto.w_i32(mut b, part)
+    verity.core.mtproto.w_bytes(mut b, bytes)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+pub fn build_save_big_file_part(file_id: i64, part: i32, total_parts: i32, bytes: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xde7b673d)
+    verity.core.mtproto.w_i64(mut b, file_id)
+    verity.core.mtproto.w_i32(mut b, part)
+    verity.core.mtproto.w_i32(mut b, total_parts)
+    verity.core.mtproto.w_bytes(mut b, bytes)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+/// messages.sendMedia with an inputMediaUploadedDocument (one filename attr).
+pub fn build_send_file(user_id: i64, access_hash: i64, file_id: i64, parts: i32, name: str, mime: str, caption: str, random_id: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x330e77f)
+    verity.core.mtproto.w_u32(mut b, 0)  // flags
+    verity.core.mtproto.w_u32(mut b, 0x59511722)  // inputPeerUser
+    verity.core.mtproto.w_i64(mut b, user_id)
+    verity.core.mtproto.w_i64(mut b, access_hash)
+    // media: inputMediaUploadedDocument#37c9330
+    verity.core.mtproto.w_u32(mut b, 0x37c9330)
+    verity.core.mtproto.w_u32(mut b, 0)  // flags
+    // file: inputFile#f52ff27f id:long parts:int name:string md5_checksum:string
+    verity.core.mtproto.w_u32(mut b, 0xf52ff27f)
+    verity.core.mtproto.w_i64(mut b, file_id)
+    verity.core.mtproto.w_i32(mut b, parts)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(name))
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(""))
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(mime))
+    // attributes: Vector<DocumentAttribute> with one documentAttributeFilename
+    verity.core.mtproto.w_u32(mut b, 1)
+    verity.core.mtproto.w_u32(mut b, 0x15590068)
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(name))
+    // message + random_id
+    verity.core.mtproto.w_bytes(mut b, std.bytes.of_str(caption))
+    verity.core.mtproto.w_i64(mut b, random_id)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+// --- bot callbacks (BotFather buttons) ----------------------------------
+
+/// messages.getBotCallbackAnswer#9342ca07 for a BotFather button.
+pub fn build_get_bot_callback_answer(user_id: i64, access_hash: i64, msg_id: i32, data: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x9342ca07)
+    verity.core.mtproto.w_u32(mut b, 1)  // flags: data present
+    verity.core.mtproto.w_u32(mut b, 0x59511722)  // inputPeerUser
+    verity.core.mtproto.w_i64(mut b, user_id)
+    verity.core.mtproto.w_i64(mut b, access_hash)
+    verity.core.mtproto.w_i32(mut b, msg_id)
+    verity.core.mtproto.w_bytes(mut b, data)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+pub struct BotCallbackAnswer {
+    pub ok: bool = false
+    pub message: str = ""
+    pub url: str = ""
+}
+
+/// Parse messages.botCallbackAnswer#36585ea4.
+pub fn parse_bot_callback_answer(bytes: Vec<u8>) -> BotCallbackAnswer {
+    let r = TlRd { buf: bytes.clone(), pos: 0 }
+    if tl_u32(mut r) != 0x36585ea4 { return BotCallbackAnswer {} }
+    let flags = tl_u32(mut r)
+    let out = BotCallbackAnswer { ok: true }
+    if (flags & 1) != 0 { out.message = tl_str(mut r) }
+    if (flags & 4) != 0 { out.url = tl_str(mut r) }
+    out
+}
+
+// --- auth.sentCode parsing ----------------------------------------------
+
+pub struct SentCode {
+    pub ok: bool = false
+    pub code_type: str = ""
+    pub code_length: i32 = 0
+    pub phone_code_hash: str = ""
+    pub next_type: str = ""
+    pub timeout: i32 = 0
+}
+
+fn code_type_name(ctor: u32) -> str {
+    if ctor == 0x72a3158c { return "sms".clone() }
+    if ctor == 0x741cd3e3 { return "call".clone() }
+    if ctor == 0x226ccefb { return "flashcall".clone() }
+    if ctor == 0xd61ad6ee { return "missedcall".clone() }
+    if ctor == 0x06ed998c { return "fragment".clone() }
+    "unknown".clone()
+}
+
+fn parse_sent_code_type(mut r: TlRd) -> (str, i32) {
+    let ctor = tl_u32(mut r)
+    if ctor == 0x3dbb5986 { return ("app".clone(), tl_i32(mut r)) }
+    if ctor == 0xc000bba2 { return ("sms".clone(), tl_i32(mut r)) }
+    if ctor == 0x5353e5a7 { return ("call".clone(), tl_i32(mut r)) }
+    if ctor == 0xab03c6d9 {
+        let _ = tl_str(mut r)
+        return ("flashcall".clone(), 0)
+    }
+    if ctor == 0x82006484 {
+        let _ = tl_str(mut r)
+        return ("missedcall".clone(), tl_i32(mut r))
+    }
+    if ctor == 0xf450f59b {
+        let flags = tl_u32(mut r)
+        let _ = tl_str(mut r)
+        let len = tl_i32(mut r)
+        if (flags & 8) != 0 { let _ = tl_i32(mut r) }
+        if (flags & 16) != 0 { let _ = tl_i32(mut r) }
+        return ("email".clone(), len)
+    }
+    if ctor == 0xa5491dea {
+        let _ = tl_u32(mut r)
+        return ("setup_email".clone(), 0)
+    }
+    if ctor == 0xd9565c39 {
+        let _ = tl_str(mut r)
+        return ("fragment".clone(), tl_i32(mut r))
+    }
+    if ctor == 0x9fd736 {
+        let flags = tl_u32(mut r)
+        if (flags & 1) != 0 { let _ = tl_bytes(mut r) }
+        if (flags & 4) != 0 { let _ = tl_i64(mut r) }
+        if (flags & 4) != 0 { let _ = tl_bytes(mut r) }
+        if (flags & 2) != 0 { let _ = tl_str(mut r) }
+        if (flags & 2) != 0 { let _ = tl_i32(mut r) }
+        return ("firebase".clone(), tl_i32(mut r))
+    }
+    if ctor == 0xa416ac81 {
+        let flags = tl_u32(mut r)
+        if (flags & 1) != 0 { let _ = tl_str(mut r) }
+        return ("sms_word".clone(), 0)
+    }
+    if ctor == 0xb37794af {
+        let flags = tl_u32(mut r)
+        if (flags & 1) != 0 { let _ = tl_str(mut r) }
+        return ("sms_phrase".clone(), 0)
+    }
+    ("unknown".clone(), 0)
+}
+
+// Parses auth.SentCode: auth.sentCode#5e002502, auth.sentCodeSuccess#2390fe44.
+pub fn parse_sent_code(bytes: Vec<u8>) -> SentCode {
+    let r = TlRd { buf: bytes.clone(), pos: 0 }
+    parse_sent_code_rd(mut r)
+}
+
+fn parse_sent_code_rd(mut r: TlRd) -> SentCode {
+    let ctor = tl_u32(mut r)
+    if ctor == 0x2390fe44 {
+        return SentCode { ok: true, code_type: "success".clone() }
+    }
+    if ctor != 0x5e002502 {
+        return SentCode {}
+    }
+    let flags = tl_u32(mut r)
+    let t = parse_sent_code_type(mut r)
+    let hash = tl_str(mut r)
+    let out = SentCode { ok: true, code_type: t.0, code_length: t.1, phone_code_hash: hash }
+    if (flags & 1) != 0 {
+        out.next_type = code_type_name(tl_u32(mut r))
+    }
+    if (flags & 2) != 0 {
+        out.timeout = tl_i32(mut r)
+    }
+    out
+}
+
+// --- user + authorization parsing ---------------------------------------
+
+pub struct TlUser {
+    pub id: i64 = 0
+    pub access_hash: i64 = 0
+    pub first_name: str = ""
+    pub username: str = ""
+}
+
+pub fn parse_user(bytes: Vec<u8>) -> TlUser {
+    let r = TlRd { buf: bytes.clone(), pos: 0 }
+    parse_user_rd(mut r)
+}
+
+fn parse_user_rd(mut r: TlRd) -> TlUser {
+    let ctor = tl_u32(mut r)
+    if ctor == 0xd3bc4b7a {
+        return TlUser { id: tl_i64(mut r) }
+    }
+    if ctor != 0xb1b8cc83 {
+        return TlUser {}
+    }
+    let flags = tl_u32(mut r)
+    let flags2 = tl_u32(mut r)
+    let _ = flags2
+    let out = TlUser {}
+    out.id = tl_i64(mut r)
+    if (flags & 1) != 0 { out.access_hash = tl_i64(mut r) }
+    if (flags & 2) != 0 { out.first_name = tl_str(mut r) }
+    if (flags & 4) != 0 { let _ = tl_str(mut r) }
+    if (flags & 8) != 0 { out.username = tl_str(mut r) }
+    out
+}
+
+pub struct Authorization {
+    pub ok: bool = false
+    pub flags: u32 = 0
+    pub user_id: i64 = 0
+    pub access_hash: i64 = 0
+    pub first_name: str = ""
+    pub username: str = ""
+}
+
+// Parses auth.Authorization: auth.authorization#2ea2c0d4.
+pub fn parse_authorization(bytes: Vec<u8>) -> Authorization {
+    let r = TlRd { buf: bytes.clone(), pos: 0 }
+    parse_authorization_rd(mut r)
+}
+
+fn parse_authorization_rd(mut r: TlRd) -> Authorization {
+    let ctor = tl_u32(mut r)
+    if ctor != 0x2ea2c0d4 {
+        return Authorization {}
+    }
+    let flags = tl_u32(mut r)
+    if (flags & 2) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 1) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 4) != 0 { let _ = tl_bytes(mut r) }
+    let user = parse_user_rd(mut r)
+    Authorization {
+        ok: true,
+        flags: flags,
+        user_id: user.id,
+        access_hash: user.access_hash,
+        first_name: user.first_name,
+        username: user.username,
+    }
+}
+
+// --- contacts.resolvedPeer parsing --------------------------------------
+
+pub struct ResolvedPeer {
+    pub user_id: i64 = 0
+    pub access_hash: i64 = 0
+}
+
+fn skip_chat(mut r: TlRd) -> bool {
+    let ctor = tl_u32(mut r)
+    if ctor == 0x29562865 {
+        let _ = tl_i64(mut r)
+        return true
+    }
+    if ctor == 0x6592a1a7 || ctor == 0x6592a036 {
+        let _ = tl_i64(mut r)
+        let _ = tl_str(mut r)
+        return true
+    }
+    if ctor == 0x17d493d5 {
+        let flags = tl_u32(mut r)
+        let _ = tl_i64(mut r)
+        let _ = tl_i64(mut r)
+        let _ = tl_str(mut r)
+        if (flags & 0x10000) != 0 { let _ = tl_i32(mut r) }
+        return true
+    }
+    false
+}
+
+// Parses contacts.ResolvedPeer: resolvedPeer#7f077ad9 peer:Peer
+// chats:Vector<Chat> users:Vector<User>. Returns the user peer and its
+// access_hash looked up in the users vector.
+pub fn parse_resolved_peer(bytes: Vec<u8>) -> Option<ResolvedPeer> {
+    let r = TlRd { buf: bytes.clone(), pos: 0 }
+    parse_resolved_peer_rd(mut r)
+}
+
+fn read_vec_count(mut r: TlRd) -> u64 {
+    let first = tl_u32(mut r)
+    if first == 0x1cb5c415 { return tl_u32(mut r).to_u64() }
+    first.to_u64()
+}
+
+fn parse_resolved_peer_rd(mut r: TlRd) -> Option<ResolvedPeer> {
+    let ctor = tl_u32(mut r)
+    if ctor != 0x7f077ad9 { return Option.None }
+    let peer_ctor = tl_u32(mut r)
+    let peer_id: i64 = if peer_ctor == 0x59511722 {
+        tl_i64(mut r)
+    } else {
+        let _ = tl_i64(mut r)
+        0
+    }
+    if peer_id == 0 { return Option.None }
+    let chats = read_vec_count(mut r)
+    let ci: u64 = 0
+    while ci < chats {
+        if !skip_chat(mut r) { return Option.None }
+        ci = ci + 1
+    }
+    let users = read_vec_count(mut r)
+    let ui: u64 = 0
+    while ui < users {
+        if r.pos >= r.buf.len() { return Option.None }
+        let user = parse_user_rd(mut r)
+        if user.id == peer_id {
+            return Option.Some(ResolvedPeer { user_id: peer_id, access_hash: user.access_hash })
+        }
+        ui = ui + 1
+    }
+    Option.None
+}
+
+// --- messages.getHistory parsing ----------------------------------------
+
+pub struct HistoryMessage {
+    pub id: i32 = 0
+    pub peer_id: i64 = 0
+    pub from_id: i64 = 0
+    pub date: i32 = 0
+    pub text: str = ""
+    pub out: bool = false
+}
+
+// Parses the reply of messages.getHistory into message records.
+pub fn parse_history(bytes: Vec<u8>) -> Vec<HistoryMessage> {
+    let r = TlRd { buf: bytes.clone(), pos: 0 }
+    parse_history_rd(mut r)
+}
+
+fn parse_peer(mut r: TlRd) -> i64 {
+    let ctor = tl_u32(mut r)
+    if ctor == 0x59511722 { return tl_i64(mut r) }
+    if ctor == 0x36c6019a { return tl_i64(mut r) }
+    if ctor == 0xa2a5371e { return tl_i64(mut r) }
+    0
+}
+
+fn parse_fwd_header(mut r: TlRd) {
+    let ctor = tl_u32(mut r)
+    if ctor != 0x4e4df4bb { return }
+    let flags = tl_u32(mut r)
+    if (flags & 1) != 0 { let _ = parse_peer(mut r) }
+    if (flags & 32) != 0 { let _ = tl_str(mut r) }
+    let _ = tl_i32(mut r)
+    if (flags & 4) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 8) != 0 { let _ = tl_str(mut r) }
+    if (flags & 16) != 0 { let _ = parse_peer(mut r) }
+    if (flags & 16) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 64) != 0 { let _ = tl_str(mut r) }
+    if (flags & 256) != 0 { let _ = parse_peer(mut r) }
+    if (flags & 512) != 0 { let _ = tl_str(mut r) }
+    if (flags & 1024) != 0 { let _ = tl_i32(mut r) }
+}
+
+fn parse_reply_header(mut r: TlRd) {
+    let ctor = tl_u32(mut r)
+    if ctor == 0x0e5af939 {
+        let _ = parse_peer(mut r)
+        let _ = tl_i32(mut r)
+        return
+    }
+    if ctor != 0xddb5ab75 { return }
+    let flags = tl_u32(mut r)
+    if (flags & 16) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 1) != 0 { let _ = parse_peer(mut r) }
+    if (flags & 32) != 0 { parse_fwd_header(mut r) }
+    if (flags & 256) != 0 { return }
+    if (flags & 2) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 64) != 0 { let _ = tl_str(mut r) }
+    if (flags & 128) != 0 { return }
+    if (flags & 1024) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 2048) != 0 { let _ = tl_i32(mut r) }
+    if (flags & 4096) != 0 { let _ = tl_bytes(mut r) }
+    if (flags & 16384) != 0 { return }
+}
+
+fn parse_message_rd(mut r: TlRd) -> HistoryMessage {
+    let out = HistoryMessage {}
+    let ctor = tl_u32(mut r)
+    if ctor == 0x90a6ca84 {
+        let flags = tl_u32(mut r)
+        out.id = tl_i32(mut r)
+        if (flags & 1) != 0 { out.peer_id = parse_peer(mut r) }
+        return out
+    }
+    if ctor == 0x7600b9d3 {
+        let flags = tl_u32(mut r)
+        let flags2 = tl_u32(mut r)
+        out.out = (flags & 2) != 0
+        out.id = tl_i32(mut r)
+        if (flags & 0x100) != 0 { out.from_id = parse_peer(mut r) }
+        if (flags & 0x20000000) != 0 { let _ = tl_i32(mut r) }
+        if (flags2 & 0x1000) != 0 { let _ = tl_str(mut r) }
+        out.peer_id = parse_peer(mut r)
+        if (flags & 0x10000000) != 0 { let _ = parse_peer(mut r) }
+        if (flags & 4) != 0 { parse_fwd_header(mut r) }
+        if (flags & 0x800) != 0 { let _ = tl_i64(mut r) }
+        if (flags2 & 1) != 0 { let _ = tl_i64(mut r) }
+        if (flags2 & 0x80000) != 0 { let _ = parse_peer(mut r) }
+        if (flags & 8) != 0 { parse_reply_header(mut r) }
+        out.date = tl_i32(mut r)
+        out.text = tl_str(mut r)
+        return out
+    }
+    if ctor == 0x7a800e0a {
+        let flags = tl_u32(mut r)
+        out.out = (flags & 2) != 0
+        out.id = tl_i32(mut r)
+        if (flags & 0x100) != 0 { out.from_id = parse_peer(mut r) }
+        out.peer_id = parse_peer(mut r)
+        if (flags & 0x10000000) != 0 { let _ = parse_peer(mut r) }
+        if (flags & 8) != 0 { parse_reply_header(mut r) }
+        out.date = tl_i32(mut r)
+        return out
+    }
+    out
+}
+
+fn parse_message_vec(mut r: TlRd) -> Vec<HistoryMessage> {
+    let out = Vec.new<HistoryMessage>()
+    let count = tl_u32(mut r).to_u64()
+    let i: u64 = 0
+    while i < count {
+        if r.pos >= r.buf.len() { break }
+        out.push(parse_message_rd(mut r))
+        i = i + 1
+    }
+    out
+}
+
+fn parse_history_rd(mut r: TlRd) -> Vec<HistoryMessage> {
+    let ctor = tl_u32(mut r)
+    if ctor == 0x1d73e7ea {
+        return parse_message_vec(mut r)
+    }
+    if ctor == 0x5f206716 {
+        let flags = tl_u32(mut r)
+        let _ = tl_i32(mut r)
+        if (flags & 1) != 0 { let _ = tl_i32(mut r) }
+        if (flags & 4) != 0 { let _ = tl_i32(mut r) }
+        if (flags & 8) != 0 {
+            let _ = tl_u32(mut r)
+            let _ = tl_i32(mut r)
+            let _ = tl_i32(mut r)
+            let f2 = tl_u32(mut r)
+            if (f2 & 1) != 0 { let _ = tl_i32(mut r) }
+            let _ = tl_i64(mut r)
+        }
+        return parse_message_vec(mut r)
+    }
+    if ctor == 0xc776ba4e {
+        let flags = tl_u32(mut r)
+        let _ = tl_i32(mut r)
+        let _ = tl_i32(mut r)
+        if (flags & 4) != 0 { let _ = tl_i32(mut r) }
+        return parse_message_vec(mut r)
+    }
+    Vec.new<HistoryMessage>()
+}

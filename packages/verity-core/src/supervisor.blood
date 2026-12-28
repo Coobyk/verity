@@ -1,0 +1,181 @@
+namespace verity.core.supervisor
+
+pub const MAX_CRASH_RETRIES: u32 = 3
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[supervisor] $msg")
+}
+
+fn tail_of(buf: std.bytes.Bytes, max: u64) -> str {
+    let view = buf.view_of()
+    if view.len() <= max { return std.text.from_utf8_slice(view) ?? "" }
+    let start = view.len() - max
+    owned((std.text.from_utf8_slice(view[start..view.len()]) ?? "").clone())
+}
+
+fn drain_stderr(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) {
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try { child.read_stderr_within(mut chunk, 0)? } catch { _ => 0 }
+        if n == 0 { break }
+        buf.push_bytes(chunk.view_of())
+        if buf.len() > 64 * 1024 {
+            let view = buf.view_of()
+            let start = view.len() - 32 * 1024
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(view[start..view.len()])
+            let _ = std.mem.replace(mut buf, move rest)
+        }
+    }
+}
+
+fn write_crash_report(crashes: u32, uptime_s: i64, stderr_tail: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sql.Db, http.Client, std.sys.Stdio } {
+    let dir = verity.core.config.deaths_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; () } catch { _ => () }
+    let stamp = verity.core.store.now_secs()
+    let path = "${dir}/crash-$stamp.md"
+    let report = "# Verity crash report\n\n- crashes: $crashes\n- uptime: ${uptime_s}s\n- when: $stamp\n\n## stderr tail\n\n```\n${stderr_tail}\n```\n"
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(report.clone()))?; () } catch { _ => () }
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id ?? 0
+    if owner != 0 {
+        let bot = try verity.core.store.primary_bot()
+        if bot is .Ok(.Some(b)) {
+            let api = verity.core.botapi.api_for(b.token.clone())
+            let _ = try verity.core.botapi.send_message(api, owner, "💥 ${b.name} crashed $crashes times. Report saved to deaths/", Option.None)
+        }
+    }
+    log("crash report written: $path")
+}
+
+fn run_update(repo_dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    log("self-update: fetching origin/main")
+    let pull_args = Vec.new<str>()
+    pull_args.push("-C")
+    pull_args.push(repo_dir.clone())
+    pull_args.push("pull")
+    pull_args.push("--ff-only")
+    let _ = verity.core.exec.capture_cmd("git", pull_args)
+    let build_args = Vec.new<str>()
+    build_args.push("build")
+    log("self-update: rebuilding")
+    let _ = verity.core.exec.capture_cmd("blood", build_args)
+}
+
+pub fn next_backoff_state(crashes: u32, uptime_s: i64, intentional: bool, quick_crash: bool) -> (u32, u64) {
+    if intentional {
+        // `:::restart:::` and self-update recycles are planned; they must not
+        // consume the crash budget or inherit crash backoff.
+        return (0, 1)
+    }
+    if uptime_s < 60 || quick_crash {
+        let next = crashes + 1
+        let exp: u64 = if next > 5 { 5 } else { next.to_u64() }
+        return (next, 1 << exp)
+    }
+    (0, 1)
+}
+
+pub fn run(serve_args: Vec<str>, self_update: bool) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let repo_dir = verity.core.config.home()
+    let binary = std.sys.Env.var("VERITY_SERVE_BIN") ?? std.sys.Process.self_path() ?? "verity"
+    let crashes: u32 = 0
+    let last_update = verity.core.store.now_secs()
+    loop {
+        if verity.core.liveness.is_asleep() {
+            log("asleep flag set — supervisor staying down")
+            return
+        }
+        if self_update && verity.core.store.now_secs() - last_update > 900 {
+            run_update(repo_dir.clone())
+        }
+        let cmd = std.sys.command(binary.clone())
+        std.sys.arg(mut cmd, "serve")
+        for a in serve_args {
+            std.sys.arg(mut cmd, a.clone())
+        }
+        std.sys.in_dir(mut cmd, repo_dir.clone())
+        let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+            .Ok(c) => c,
+            .Err(_) => {
+                log("failed to spawn serve child")
+                sleep_secs(2)
+                continue
+            }
+        }
+        child.close_stdin()
+        let started = std.time.wall_ns()
+        let stderr_buf = std.bytes.Bytes.new()
+        let quick_crash: bool = false
+        let intentional: bool = false
+        let wait_loops: u64 = 0
+        loop {
+            drain_stderr(mut child, mut stderr_buf)
+            let exited = try { child.try_wait()? } catch { _ => Option.None<std.sys.Exit> }
+            if exited is .Some(_) {
+                drain_stderr(mut child, mut stderr_buf)
+                let exit = try { child.close_exit()? } catch { _ => std.sys.Exit.Unknown }
+                let _ = exit
+                if verity.core.liveness.take_restart_request() { intentional = true }
+                break
+            }
+            if verity.core.liveness.take_restart_request() {
+                log("restart requested — recycling serve child")
+                child.abort()
+                intentional = true
+                break
+            }
+            if verity.core.liveness.is_asleep() {
+                log("asleep flag appeared — stopping serve child")
+                child.abort()
+                return
+            }
+            let uptime_s = (std.time.wall_ns() - started) / 1_000_000_000
+            if uptime_s > 60 && verity.core.liveness.serve_heartbeat_stale() {
+                log("serve heartbeat stale — killing wedged child")
+                child.abort()
+                quick_crash = true
+                break
+            }
+            wait_loops = wait_loops + 1
+            sleep_ms(1500)
+            if wait_loops > 400 {
+                child.abort()
+                quick_crash = true
+                break
+            }
+        }
+        let uptime_s = (std.time.wall_ns() - started) / 1_000_000_000
+        let tail = tail_of(stderr_buf, 2000)
+        if verity.core.liveness.take_restart_request() { intentional = true }
+        let state = next_backoff_state(crashes, uptime_s, intentional, quick_crash)
+        crashes = state.0
+        let wait_s = state.1
+        if crashes >= MAX_CRASH_RETRIES {
+            log("crash limit reached — writing death report")
+            write_crash_report(crashes, uptime_s, tail)
+            verity.core.liveness.set_asleep("crash limit")
+            return
+        }
+        if intentional {
+            log("serve child recycled after ${uptime_s}s; restarting")
+        } else {
+            log("serve child exited after ${uptime_s}s; restarting in ${wait_s}s")
+        }
+        sleep_secs(wait_s)
+    }
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+fn sleep_secs(s: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.seconds(s.to_i64()))
+}

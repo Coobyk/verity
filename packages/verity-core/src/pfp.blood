@@ -1,0 +1,682 @@
+namespace verity.core.pfp
+
+// BallsMaker avatars: seeded geometric silhouettes with two stadium eye
+// cut-outs, rendered as RGBA and encoded to PNG. Ported from the pfp crate
+// in github.com/Coobyk/ballsmaker (rng / color / shape / lib) with a small
+// scanline rasterizer in place of resvg.
+
+const PI: f64 = 3.141592653589793
+const TAU: f64 = 6.283185307179586
+const EXTENT: f64 = 0.31
+const CORNER_REACH: f64 = 0.27
+const CORNER_BEND: f64 = 0.65
+const CHROMA: f64 = 0.22
+const LIGHT_L: f64 = 0.62
+const EYE_GAP: f64 = 0.11
+const EYE_W: f64 = 0.065
+const EYE_H: f64 = 0.16
+const EYE_Y: f64 = 0.50
+const N_SHAPES: u64 = 11
+
+// --- deterministic RNG (xorshift64*) ---------------------------------------
+
+struct Rng {
+    pub state: u64 = 0
+}
+
+fn rng_new(seed: u64) -> Rng {
+    if seed == 0 { Rng { state: 0xFFFFFFFFFFFFFFFF } } else { Rng { state: seed } }
+}
+
+@overflow(wrap)
+fn rng_next(mut r: Rng) -> u64 {
+    let x = r.state
+    let y = x ^ (x >> 12)
+    let z = y ^ (y << 25)
+    let w = z ^ (z >> 27)
+    r.state = w
+    w * 0x2545F4914F6CDD1D
+}
+
+fn rng_f(mut r: Rng) -> f64 {
+    let n = rng_next(mut r) >> 11
+    n.to_f64() / 9007199254740992.0
+}
+
+fn rng_range(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    lo + rng_f(mut r) * (hi - lo)
+}
+
+fn rng_u(mut r: Rng, n: u64) -> u64 {
+    (rng_next(mut r) >> 33) % n
+}
+
+// --- colour ------------------------------------------------------------
+
+fn fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn gamma_u8(x: f64) -> u8 {
+    let g = if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055
+    }
+    (clamp01(g) * 255.0).round().to_u8()
+}
+
+fn oklch(l: f64, c: f64, h: f64) -> (u8, u8, u8) {
+    let hr = h * PI / 180.0
+    let a = c * hr.cos()
+    let b = c * hr.sin()
+    let lp = l + 0.3963377774 * a + 0.2158037573 * b
+    let mp = l - 0.1055613458 * a - 0.0638541729 * b
+    let sp = l - 0.0894841775 * a - 1.2914855480 * b
+    let ll = lp * lp * lp
+    let mm = mp * mp * mp
+    let ss = sp * sp * sp
+    let rl = 4.0767416621 * ll - 3.3077115913 * mm + 0.2309699292 * ss
+    let gl = -1.2684380046 * ll + 2.6097574011 * mm - 0.3413193965 * ss
+    let bl = -0.0041960863 * ll - 0.7034186147 * mm + 1.7076147010 * ss
+    (gamma_u8(rl), gamma_u8(gl), gamma_u8(bl))
+}
+
+// --- path segments -------------------------------------------------------
+
+enum Seg {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Quad { cx: f64, cy: f64, x: f64, y: f64 }
+    Cubic { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 }
+    Arc { rx: f64, ry: f64, large: bool, sweep: bool, x: f64, y: f64 }
+}
+
+fn circle_path(c: f64, r: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    out.push(Seg.Move { x: c - r, y: c })
+    out.push(Seg.Arc { rx: r, ry: r, large: true, sweep: false, x: c + r, y: c })
+    out.push(Seg.Arc { rx: r, ry: r, large: true, sweep: false, x: c - r, y: c })
+    out
+}
+
+fn ngon(n: u64, c: f64, r: f64, rot: f64) -> Vec<(f64, f64)> {
+    let out = Vec.new<(f64, f64)>()
+    let i: u64 = 0
+    while i < n {
+        let a = rot + i.to_f64() * TAU / n.to_f64()
+        out.push((c + r * a.cos(), c + r * a.sin()))
+        i = i + 1
+    }
+    out
+}
+
+fn star(c: f64, r: f64, rot: f64) -> Vec<(f64, f64)> {
+    let out = Vec.new<(f64, f64)>()
+    let i: u64 = 0
+    while i < 10 {
+        let rr = if i % 2 == 0 { r } else { r * 0.56 }
+        let a = rot + i.to_f64() * TAU / 10.0
+        out.push((c + rr * a.cos(), c + rr * a.sin()))
+        i = i + 1
+    }
+    out
+}
+
+fn eased(v: Vec<(f64, f64)>, tr: f64, q: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let n = v.len()
+    let area2: f64 = {
+        let acc: f64 = 0.0
+        let i: u64 = 0
+        while i < n {
+            let a = v[i]
+            let b = v[(i + 1) % n]
+            acc = acc + a.0 * b.1 - b.0 * a.1
+            i = i + 1
+        }
+        acc
+    }
+    let i: u64 = 0
+    while i < n {
+        let p = v[i]
+        let a = v[(i + n - 1) % n]
+        let b = v[(i + 1) % n]
+        let la = (a.0 - p.0).hypot(a.1 - p.1)
+        let lb = (b.0 - p.0).hypot(b.1 - p.1)
+        let ux = (a.0 - p.0) / la
+        let uy = (a.1 - p.1) / la
+        let wx = (b.0 - p.0) / lb
+        let wy = (b.1 - p.1) / lb
+        let reflex = (ux * wy - uy * wx) * area2 > 0.0
+        let t = if reflex {
+            fmin(la * 0.25, lb * 0.25)
+        } else {
+            fmin(tr, fmin(la * 0.5, lb * 0.5))
+        }
+        let t1x = p.0 + ux * t
+        let t1y = p.1 + uy * t
+        let t2x = p.0 + wx * t
+        let t2y = p.1 + wy * t
+        if i == 0 {
+            out.push(Seg.Move { x: t1x, y: t1y })
+        } else {
+            out.push(Seg.Line { x: t1x, y: t1y })
+        }
+        if !reflex {
+            let h = t * q
+            out.push(Seg.Cubic {
+                c1x: t1x - ux * h,
+                c1y: t1y - uy * h,
+                c2x: t2x - wx * h,
+                c2y: t2y - wy * h,
+                x: t2x,
+                y: t2y,
+            })
+        } else {
+            out.push(Seg.Quad { cx: p.0, cy: p.1, x: t2x, y: t2y })
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn capsule_path(c: f64, w: f64, h: f64, tilt: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let r = w / 2.0
+    let ch = (h - w) / 2.0
+    let cs = tilt.cos()
+    let sn = tilt.sin()
+    let lt = (c + (-r) * cs - (-ch) * sn, c + (-r) * sn + (-ch) * cs)
+    let lb = (c + (-r) * cs - ch * sn, c + (-r) * sn + ch * cs)
+    let rb = (c + r * cs - ch * sn, c + r * sn + ch * cs)
+    let rt = (c + r * cs - (-ch) * sn, c + r * sn + (-ch) * cs)
+    out.push(Seg.Move { x: lt.0, y: lt.1 })
+    out.push(Seg.Line { x: lb.0, y: lb.1 })
+    out.push(Seg.Arc { rx: r, ry: r, large: false, sweep: false, x: rb.0, y: rb.1 })
+    out.push(Seg.Line { x: rt.0, y: rt.1 })
+    out.push(Seg.Arc { rx: r, ry: r, large: false, sweep: false, x: lt.0, y: lt.1 })
+    out
+}
+
+fn valley(c1: (f64, f64), r1: f64, c2: (f64, f64), r2: f64, f: f64, inward: (f64, f64)) -> ((f64, f64), (f64, f64)) {
+    let dx = c2.0 - c1.0
+    let dy = c2.1 - c1.1
+    let d = dx.hypot(dy)
+    let a = ((r1 + f) * (r1 + f) - (r2 + f) * (r2 + f) + d * d) / (2.0 * d)
+    let h = fmax((r1 + f) * (r1 + f) - a * a, 0.0).sqrt()
+    let ux = dx / d
+    let uy = dy / d
+    let px = c1.0 + a * ux
+    let py = c1.1 + a * uy
+    let v1 = (px - h * uy, py + h * ux)
+    let v2 = (px + h * uy, py - h * ux)
+    let d1 = (v1.0 - inward.0).hypot(v1.1 - inward.1)
+    let d2 = (v2.0 - inward.0).hypot(v2.1 - inward.1)
+    let v = if d1 > d2 { v1 } else { v2 }
+    let t1 = (c1.0 + (v.0 - c1.0) * r1 / (r1 + f), c1.1 + (v.1 - c1.1) * r1 / (r1 + f))
+    let t2 = (c2.0 + (v.0 - c2.0) * r2 / (r2 + f), c2.1 + (v.1 - c2.1) * r2 / (r2 + f))
+    (t1, t2)
+}
+
+fn cloud_path(c: f64, r: f64, tilt: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let bumps: [((f64, f64), f64); 4] = [((-0.68, 0.17), 0.35), ((-0.38, -0.17), 0.46), ((0.16, -0.22), 0.58), ((0.58, 0.04), 0.48)]
+    let f: f64 = 0.07
+    let base: f64 = 0.52
+    let k = r / 1.06
+    let cs = tilt.cos()
+    let sn = tilt.sin()
+    let joins = Vec.new<((f64, f64), (f64, f64))>()
+    let j: u64 = 0
+    while j < 3 {
+        let b0 = bumps[j]
+        let b1 = bumps[j + 1]
+        joins.push(valley(b0.0, b0.1, b1.0, b1.1, f, (0.0, base)))
+        j = j + 1
+    }
+    let b00 = bumps[0].0.0
+    let b30 = bumps[3].0.0
+    let bl: (f64, f64) = (c + b00 * k * cs - (base + 0.14) * k * sn, c + b00 * k * sn + (base + 0.14) * k * cs)
+    let br: (f64, f64) = (c + b30 * k * cs - (base + 0.14) * k * sn, c + b30 * k * sn + (base + 0.14) * k * cs)
+    let fk = f * k
+    out.push(Seg.Move { x: bl.0, y: bl.1 })
+    out.push(Seg.Line { x: br.0, y: br.1 })
+    let i: i64 = 3
+    while i >= 0 {
+        let ii = i.to_u64()
+        let brk = bumps[ii].1 * k
+        if i == 0 {
+            out.push(Seg.Arc { rx: brk, ry: brk, large: false, sweep: false, x: bl.0, y: bl.1 })
+        } else {
+            let jn = joins[ii - 1]
+            let to = (c + jn.1.0 * k * cs - (jn.1.1 + 0.14) * k * sn, c + jn.1.0 * k * sn + (jn.1.1 + 0.14) * k * cs)
+            out.push(Seg.Arc { rx: brk, ry: brk, large: false, sweep: false, x: to.0, y: to.1 })
+            let t = (c + jn.0.0 * k * cs - (jn.0.1 + 0.14) * k * sn, c + jn.0.0 * k * sn + (jn.0.1 + 0.14) * k * cs)
+            out.push(Seg.Arc { rx: fk, ry: fk, large: false, sweep: true, x: t.0, y: t.1 })
+        }
+        i = i - 1
+    }
+    out
+}
+
+fn flower_path(c: f64, r: f64, tilt: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let n: u64 = 6
+    let rho = 0.68
+    let pr = 0.5
+    let f = 0.28
+    let petals = Vec.new<(f64, f64)>()
+    let i: u64 = 0
+    while i < n {
+        let a = tilt - PI / 2.0 + i.to_f64() * TAU / 6.0
+        petals.push((rho * a.cos(), rho * a.sin()))
+        i = i + 1
+    }
+    let joins = Vec.new<((f64, f64), (f64, f64))>()
+    let j: u64 = 0
+    while j < n {
+        joins.push(valley(petals[j], pr, petals[(j + 1) % n], pr, f, (0.0, 0.0)))
+        j = j + 1
+    }
+    let k = r / (rho + pr)
+    let prk = pr * k
+    let fk = f * k
+    let m = joins[n - 1]
+    out.push(Seg.Move { x: c + m.1.0 * k, y: c + m.1.1 * k })
+    let jj: u64 = 0
+    while jj < n {
+        let jn = joins[jj]
+        let t = (c + jn.1.0 * k, c + jn.1.1 * k)
+        let e = (c + jn.0.0 * k, c + jn.0.1 * k)
+        out.push(Seg.Arc { rx: prk, ry: prk, large: false, sweep: true, x: e.0, y: e.1 })
+        out.push(Seg.Arc { rx: fk, ry: fk, large: false, sweep: false, x: t.0, y: t.1 })
+        jj = jj + 1
+    }
+    out
+}
+
+fn drop_path(c: f64, r: f64, tilt: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let py = -0.92
+    let cy = 0.28
+    let rb = 0.62
+    let delta = 28.0 * PI / 180.0
+    let u = 0.36
+    let v = 0.45
+    let fr = 0.14
+    let d = cy - py
+    let sa = (d * d - rb * rb).sqrt() / d
+    let ca = rb / d
+    let tx = rb * sa
+    let ty = cy - rb * ca
+    let ll = (d * d - rb * rb).sqrt()
+    let ux = tx / ll
+    let uy = (ty - py) / ll
+    let s = fr * uy / ux
+    let crx = ux * s
+    let cry = py + uy * s
+    let b = std.f64.atan2(tx, cy - ty) + delta
+    let bx = rb * b.sin()
+    let by = cy - rb * b.cos()
+    let t3x = b.cos()
+    let t3y = b.sin()
+    let k = r / 0.91
+    let cs = tilt.cos()
+    let sn = tilt.sin()
+    let tlx = c + (-crx) * k * cs - (cry + 0.01) * k * sn
+    let tly = c + (-crx) * k * sn + (cry + 0.01) * k * cs
+    let trx = c + crx * k * cs - (cry + 0.01) * k * sn
+    let try_ = c + crx * k * sn + (cry + 0.01) * k * cs
+    let c1x = c + (crx + u * ux) * k * cs - (cry + u * uy + 0.01) * k * sn
+    let c1y = c + (crx + u * ux) * k * sn + (cry + u * uy + 0.01) * k * cs
+    let c2x = c + (bx - v * t3x) * k * cs - (by - v * t3y + 0.01) * k * sn
+    let c2y = c + (bx - v * t3x) * k * sn + (by - v * t3y + 0.01) * k * cs
+    let brx = c + bx * k * cs - (by + 0.01) * k * sn
+    let bry = c + bx * k * sn + (by + 0.01) * k * cs
+    let blx = c + (-bx) * k * cs - (by + 0.01) * k * sn
+    let bly = c + (-bx) * k * sn + (by + 0.01) * k * cs
+    let c3x = c + (-bx + v * t3x) * k * cs - (by - v * t3y + 0.01) * k * sn
+    let c3y = c + (-bx + v * t3x) * k * sn + (by - v * t3y + 0.01) * k * cs
+    let c4x = c + (-crx - u * ux) * k * cs - (cry + u * uy + 0.01) * k * sn
+    let c4y = c + (-crx - u * ux) * k * sn + (cry + u * uy + 0.01) * k * cs
+    let rbk = rb * k
+    let frk = fr * k
+    out.push(Seg.Move { x: tlx, y: tly })
+    out.push(Seg.Arc { rx: frk, ry: frk, large: false, sweep: true, x: trx, y: try_ })
+    out.push(Seg.Cubic { c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: brx, y: bry })
+    out.push(Seg.Arc { rx: rbk, ry: rbk, large: true, sweep: true, x: blx, y: bly })
+    out.push(Seg.Cubic { c1x: c3x, c1y: c3y, c2x: c4x, c2y: c4y, x: tlx, y: tly })
+    out
+}
+
+fn shape_for(pick: u64, c: f64, r: f64, tilt: f64) -> Vec<Seg> {
+    let up = -PI / 2.0 + tilt
+    let t = r * CORNER_REACH
+    if pick == 0 { return circle_path(c, r * 1.1) }
+    if pick == 1 { return eased(ngon(4, c, r * 1.45, PI / 4.0 + tilt), t, CORNER_BEND) }
+    if pick == 2 { return eased(ngon(3, c, r * 1.3, up), t, CORNER_BEND) }
+    if pick == 3 { return eased(ngon(5, c, r * 1.18, up), t, CORNER_BEND) }
+    if pick == 4 { return eased(ngon(6, c, r * 1.12, tilt), t, CORNER_BEND) }
+    if pick == 5 { return eased(star(c, r * 1.22, up), t, CORNER_BEND) }
+    if pick == 6 { return capsule_path(c, r * 1.4, r * 2.2, tilt) }
+    if pick == 7 { return eased(ngon(4, c, r * 1.41, tilt), t, CORNER_BEND) }
+    if pick == 8 { return cloud_path(c, r * 1.3, tilt) }
+    if pick == 9 { return flower_path(c, r * 1.15, tilt) }
+    drop_path(c, r * 1.1, tilt)
+}
+
+// --- rasterization -------------------------------------------------------
+
+fn angle_between(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+}
+
+fn arc_points(mut out: Vec<(f64, f64)>, x1: f64, y1: f64, rx0: f64, ry0: f64, large: bool, sweep: bool, x2: f64, y2: f64, steps: u64) {
+    let rx = if rx0 < 0.0 { -rx0 } else { rx0 }
+    let ry = if ry0 < 0.0 { -ry0 } else { ry0 }
+    if rx == 0.0 || ry == 0.0 {
+        out.push((x2, y2))
+        return
+    }
+    let dx2 = (x1 - x2) / 2.0
+    let dy2 = (y1 - y2) / 2.0
+    let lambda = (dx2 * dx2) / (rx * rx) + (dy2 * dy2) / (ry * ry)
+    if lambda > 1.0 {
+        let s = lambda.sqrt()
+        rx = rx * s
+        ry = ry * s
+    }
+    let num = rx * rx * ry * ry - rx * rx * dy2 * dy2 - ry * ry * dx2 * dx2
+    let den = rx * rx * dy2 * dy2 + ry * ry * dx2 * dx2
+    let coef0 = if den > 0.0 { fmax(num / den, 0.0).sqrt() } else { 0.0 }
+    let coef = if large == sweep { -coef0 } else { coef0 }
+    let cxp = coef * (rx * dy2 / ry)
+    let cyp = coef * (-ry * dx2 / rx)
+    let cx = cxp + (x1 + x2) / 2.0
+    let cy = cyp + (y1 + y2) / 2.0
+    let theta1 = angle_between(1.0, 0.0, (dx2 - cxp) / rx, (dy2 - cyp) / ry)
+    let dtheta = angle_between((dx2 - cxp) / rx, (dy2 - cyp) / ry, (-dx2 - cxp) / rx, (-dy2 - cyp) / ry)
+    if !sweep && dtheta > 0.0 { dtheta = dtheta - TAU }
+    if sweep && dtheta < 0.0 { dtheta = dtheta + TAU }
+    let i: u64 = 1
+    while i <= steps {
+        let a = theta1 + dtheta * i.to_f64() / steps.to_f64()
+        out.push((cx + rx * a.cos(), cy + ry * a.sin()))
+        i = i + 1
+    }
+}
+
+fn flatten(segs: Vec<Seg>) -> Vec<(f64, f64)> {
+    let pts = Vec.new<(f64, f64)>()
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    for seg in segs {
+        match seg {
+            .Move { x, y } => {
+                pts.push((x, y))
+                cx = x
+                cy = y
+            }
+            .Line { x, y } => {
+                pts.push((x, y))
+                cx = x
+                cy = y
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                let steps: u64 = 12
+                let i: u64 = 1
+                while i <= steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let mt = 1.0 - t
+                    let px = mt * mt * cx + 2.0 * mt * t * qx + t * t * x
+                    let py = mt * mt * cy + 2.0 * mt * t * qy + t * t * y
+                    pts.push((px, py))
+                    i = i + 1
+                }
+                cx = x
+                cy = y
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let steps: u64 = 16
+                let i: u64 = 1
+                while i <= steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let mt = 1.0 - t
+                    let a = mt * mt * mt
+                    let b = 3.0 * mt * mt * t
+                    let c = 3.0 * mt * t * t
+                    let d = t * t * t
+                    let px = a * cx + b * c1x + c * c2x + d * x
+                    let py = a * cy + b * c1y + c * c2y + d * y
+                    pts.push((px, py))
+                    i = i + 1
+                }
+                cx = x
+                cy = y
+            }
+            .Arc { rx, ry, large, sweep, x, y } => {
+                arc_points(mut pts, cx, cy, rx, ry, large, sweep, x, y, 16)
+                cx = x
+                cy = y
+            }
+        }
+    }
+    pts
+}
+
+fn inside_polygon(pts: Vec<(f64, f64)>, px: f64, py: f64) -> bool {
+    let inside = false
+    let n = pts.len()
+    if n < 3 { return false }
+    let j = n - 1
+    let i: u64 = 0
+    while i < n {
+        let a = pts[i]
+        let b = pts[j]
+        let crosses = (a.1 > py) != (b.1 > py)
+        if crosses {
+            let x_int = (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0
+            if px < x_int { inside = !inside }
+        }
+        j = i
+        i = i + 1
+    }
+    inside
+}
+
+fn inside_eye(px: f64, py: f64, ex: f64, ew: f64, eh: f64, ey: f64) -> bool {
+    let x0 = ex - ew / 2.0
+    let y0 = ey - eh / 2.0
+    let x1 = x0 + ew
+    let y1 = y0 + eh
+    if px < x0 || px > x1 || py < y0 || py > y1 { return false }
+    let r = ew / 2.0
+    let cy = if py < y0 + r { y0 + r } else if py > y1 - r { y1 - r } else { py }
+    let dx = px - (x0 + r)
+    let dy = py - cy
+    dx * dx + dy * dy <= r * r
+}
+
+// --- PNG -----------------------------------------------------------------
+
+fn crc32(bytes: [u8]) -> u64 {
+    let crc: u64 = 0xFFFFFFFF
+    for b in bytes {
+        crc = crc ^ b.to_u64()
+        let i: u64 = 0
+        while i < 8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            i = i + 1
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+fn adler32(bytes: [u8]) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for byte in bytes {
+        a = (a + byte.to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+fn put_be32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+fn put_le16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+fn put_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    put_be32(mut out, data.len())
+    let body = std.bytes.Bytes.new()
+    body.push_str(kind)
+    body.push_bytes(data)
+    out.push_bytes(body.view_of())
+    put_be32(mut out, crc32(body.view_of()))
+}
+
+fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x78)
+    out.push_byte(0x01)
+    let offset: u64 = 0
+    let total = raw.len()
+    while offset < total {
+        let remaining = total - offset
+        let take: u64 = if remaining > 65535 { 65535 } else { remaining }
+        let last = offset + take >= total
+        out.push_byte(if last { 0x01 } else { 0x00 })
+        put_le16(mut out, take)
+        put_le16(mut out, 65535 - take)
+        out.push_bytes(raw[offset..offset + take])
+        offset = offset + take
+    }
+    put_be32(mut out, adler32(raw))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_png(w: u64, h: u64, rgba: Vec<u8>) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    let y: u64 = 0
+    while y < h {
+        raw.push_byte(0)
+        let start = y * w * 4
+        raw.push_bytes(rgba.view_of()[start..start + w * 4])
+        y = y + 1
+    }
+    let png = std.bytes.Bytes.new()
+    png.push_byte(137)
+    png.push_byte(80)
+    png.push_byte(78)
+    png.push_byte(71)
+    png.push_byte(13)
+    png.push_byte(10)
+    png.push_byte(26)
+    png.push_byte(10)
+    let ihdr = std.bytes.Bytes.new()
+    put_be32(mut ihdr, w)
+    put_be32(mut ihdr, h)
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    put_chunk(mut png, "IHDR", ihdr.view_of())
+    let compressed = zlib_stored(raw.view_of())
+    put_chunk(mut png, "IDAT", compressed.view_of())
+    put_chunk(mut png, "IEND", [])
+    std.bytes.Bytes.into_vec(move png)
+}
+
+// --- public API ----------------------------------------------------------
+
+/// Render a BallsMaker avatar at `size`×`size` as a PNG (RGBA, light field,
+/// seeded colour, eyes drawn).
+pub fn render(seed: u64, size: u64) -> Vec<u8> {
+    let s = if size < 8 { 8 } else if size > 4096 { 4096 } else { size }
+    let c = s.to_f64() * 0.5
+    let bgc: (u8, u8, u8) = (249, 249, 249)
+    let rng = rng_new(seed)
+    let r = s.to_f64() * EXTENT
+    let tilt = rng_range(mut rng, -0.15, 0.15)
+    let pick = rng_u(mut rng, N_SHAPES)
+    let seeded_hue = rng_range(mut rng, 0.0, 360.0)
+    let body = oklch(LIGHT_L, CHROMA, seeded_hue)
+    let segs = shape_for(pick, c, r, tilt)
+    let poly = flatten(segs)
+    let ew = s.to_f64() * EYE_W
+    let eh = s.to_f64() * EYE_H
+    let ey = s.to_f64() * EYE_Y
+    let ex_l = c - s.to_f64() * EYE_GAP / 2.0
+    let ex_r = c + s.to_f64() * EYE_GAP / 2.0
+
+    let rgba = Vec.new<u8>()
+    let samples: u64 = 2
+    let total = (samples * samples).to_f64()
+    let y: u64 = 0
+    while y < s {
+        let x: u64 = 0
+        while x < s {
+            let body_hits: u64 = 0
+            let sy: u64 = 0
+            while sy < samples {
+                let sx: u64 = 0
+                while sx < samples {
+                    let px = x.to_f64() + (sx.to_f64() + 0.5) / samples.to_f64()
+                    let py = y.to_f64() + (sy.to_f64() + 0.5) / samples.to_f64()
+                    if inside_polygon(poly, px, py) && !inside_eye(px, py, ex_l, ew, eh, ey) && !inside_eye(px, py, ex_r, ew, eh, ey) {
+                        body_hits = body_hits + 1
+                    }
+                    sx = sx + 1
+                }
+                sy = sy + 1
+            }
+            let bf = body_hits.to_f64() / total
+            let gf = 1.0 - bf
+            rgba.push((body.0.to_f64() * bf + bgc.0.to_f64() * gf).round().to_u8())
+            rgba.push((body.1.to_f64() * bf + bgc.1.to_f64() * gf).round().to_u8())
+            rgba.push((body.2.to_f64() * bf + bgc.2.to_f64() * gf).round().to_u8())
+            rgba.push(255)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    encode_png(s, s, rgba)
+}
+
+/// Stable seed for a name — FNV-1a over the raw bytes.
+@overflow(wrap)
+pub fn name_seed(name: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let b = std.bytes.of_str(name.trim())
+    for byte in b {
+        h = h ^ byte.to_u64()
+        h = h * 0x100000001b3
+    }
+    h
+}
+
+pub fn render_for_name(name: str, size: u64) -> Vec<u8> {
+    render(name_seed(name), size)
+}

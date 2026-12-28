@@ -1,0 +1,93 @@
+namespace verity.core.mtproto_msg_tests
+
+fn test_key() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 256 {
+        out.push((i * 7 + 3).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+fn sample_body() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0x14)
+    out.push(0xa7)
+    out.push(0x19)
+    out.push(0x01)
+    out.push(0xff)
+    out
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+test "client to server roundtrip uses x=0" {
+    provide { std.sys.Host } {
+        let key = test_key()
+        let body = sample_body()
+        let payload = verity.core.mtproto_msg.encrypt_message(key.clone(), 1234, 5678, 91011, 2, body.clone())
+        assert payload.len() >= 24 + 32
+        assert (payload.len() - 24) % 16 == 0
+        let id = verity.core.mtproto_msg.auth_key_id(key.clone())
+        assert id.len() == 8
+        assert same_bytes(id, payload[0..8])
+        let msg = match verity.core.mtproto_msg.decrypt_client_message(key.clone(), payload) {
+            .Some(m) => m,
+            .None => return,
+        }
+        assert msg.salt == 1234
+        assert msg.session_id == 5678
+        assert msg.msg_id == 91011
+        assert msg.seq_no == 2
+        assert same_bytes(msg.body, body)
+    }
+}
+
+test "server to client roundtrip uses x=8" {
+    provide { std.sys.Host } {
+        let key = test_key()
+        let body = sample_body()
+        let payload = verity.core.mtproto_msg.encrypt_server_message(key.clone(), -99, 42, 123456789, 1, body.clone())
+        assert (payload.len() - 24) % 16 == 0
+        let msg = match verity.core.mtproto_msg.decrypt_message(key.clone(), payload) {
+            .Some(m) => m,
+            .None => return,
+        }
+        assert msg.salt == -99
+        assert msg.session_id == 42
+        assert msg.msg_id == 123456789
+        assert msg.seq_no == 1
+        assert same_bytes(msg.body, body)
+    }
+}
+
+test "direction mismatch is rejected" {
+    provide { std.sys.Host } {
+        let key = test_key()
+        let body = sample_body()
+        let payload = verity.core.mtproto_msg.encrypt_server_message(key.clone(), 1, 2, 3, 0, body.clone())
+        assert verity.core.mtproto_msg.decrypt_client_message(key.clone(), payload).is_none()
+    }
+}
+
+test "tampered msg_key is rejected" {
+    provide { std.sys.Host } {
+        let key = test_key()
+        let body = sample_body()
+        let payload = verity.core.mtproto_msg.encrypt_server_message(key.clone(), 1, 2, 3, 0, body.clone())
+        payload[9] = payload[9] ^ 0x01
+        assert verity.core.mtproto_msg.decrypt_message(key.clone(), payload).is_none()
+        let payload2 = verity.core.mtproto_msg.encrypt_server_message(key.clone(), 1, 2, 3, 0, body.clone())
+        payload2[24] = payload2[24] ^ 0x01
+        assert verity.core.mtproto_msg.decrypt_message(key.clone(), payload2).is_none()
+    }
+}

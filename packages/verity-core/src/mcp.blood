@@ -1,0 +1,332 @@
+namespace verity.core.mcp
+
+@derive(std.Eq)
+pub struct McpServer {
+    pub name: str,
+    pub enabled: bool = true,
+    pub kind: str = "stdio",
+    pub url: Option<str> = .None,
+    pub command: Option<str> = .None,
+    pub args: Vec<str> = Vec.new<str>()
+    pub env: Vec<(str, str)> = Vec.new<(str, str)>()
+    pub headers: Vec<(str, str)> = Vec.new<(str, str)>()
+}
+
+@derive(std.Json, std.Eq)
+pub struct McpPreset {
+    pub id: str,
+    pub label: str,
+    pub description: str,
+    pub url: Option<str> = .None,
+    pub command: Option<str> = .None,
+}
+
+pub fn presets() -> Vec<McpPreset> {
+    let out = Vec.new<McpPreset>()
+    out.push(McpPreset { id: "notion", label: "Notion", description: "Notion pages and databases via the hosted MCP server", url: Option.Some("https://mcp.notion.com/mcp") })
+    out.push(McpPreset { id: "linear", label: "Linear", description: "Linear issues and projects via the hosted MCP server", url: Option.Some("https://mcp.linear.app/sse") })
+    out.push(McpPreset { id: "github", label: "GitHub", description: "GitHub repositories, issues and pull requests", command: Option.Some("npx"), url: Option.None })
+    out.push(McpPreset { id: "calendar", label: "Calendar", description: "Google Calendar events" })
+    out.push(McpPreset { id: "gmail", label: "Gmail", description: "Gmail search and messages" })
+    out.push(McpPreset { id: "slack", label: "Slack", description: "Slack channels and messages" })
+    out.push(McpPreset { id: "custom", label: "Custom MCP server", description: "Connect any streamable HTTP, SSE or stdio MCP server" })
+    out
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => Option.None }
+}
+
+fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match field(c, key) {
+        .Some(v) => {
+            let r = try { v.as_str()? } catch { _ => return Option.None }
+            Option.Some(owned(r))
+        }
+        .None => .None,
+    }
+}
+
+fn str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    match opt_str(c, key) {
+        .Some(v) => v,
+        .None => owned(fallback),
+    }
+}
+
+fn pairs(c: std.json.Cursor, key: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if field(c, key) is .Some(arr) {
+        let i: u64 = 0
+        while i < 64 {
+            let res = try arr.index(i)
+            match res {
+                .Ok(item) => {
+                    let name = opt_str(item, "name") ?? ""
+                    let value = opt_str(item, "value") ?? ""
+                    out.push((name, value))
+                    i = i + 1
+                }
+                .Err(_) => break,
+            }
+        }
+    }
+    out
+}
+
+fn strings(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if field(c, key) is .Some(arr) {
+        let i: u64 = 0
+        while i < 256 {
+            let res = try arr.index(i)
+            match res {
+                .Ok(item) => {
+                    let v = try { item.as_str()? } catch { _ => "" }
+                    out.push(owned(v))
+                    i = i + 1
+                }
+                .Err(_) => break,
+            }
+        }
+    }
+    out
+}
+
+fn parse_server(c: std.json.Cursor) -> McpServer {
+    let kind = str_or(c, "type", "stdio")
+    McpServer {
+        name: str_or(c, "name", "server"),
+        enabled: match field(c, "enabled") { .Some(v) => try { v.as_bool()? } catch { _ => true }, .None => true },
+        kind,
+        url: opt_str(c, "url"),
+        command: opt_str(c, "command"),
+        args: strings(c, "args"),
+        env: pairs(c, "env"),
+        headers: pairs(c, "headers"),
+    }
+}
+
+pub fn parse_servers_json(text: str) -> Vec<McpServer> {
+    let out = Vec.new<McpServer>()
+    if text.trim().len() == 0 { return out }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    if field(root, "servers") is .Some(arr) {
+        let i: u64 = 0
+        while i < 512 {
+            let res = try arr.index(i)
+            match res {
+                .Ok(item) => {
+                    out.push(parse_server(item))
+                    i = i + 1
+                }
+                .Err(_) => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn load_servers() -> Vec<McpServer> needs { std.sys.Fs, std.sys.Env } {
+    let path = verity.core.config.mcp_path()
+    if !(std.sys.Fs.exists(path) ?? false) { return Vec.new<McpServer>() }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    parse_servers_json(text)
+}
+
+pub fn server_json(s: McpServer) -> str {
+    let out = "{\"name\": ${std.json.encode(s.name)}, \"enabled\": ${s.enabled}"
+    if s.kind == "stdio" {
+        out.push(", \"type\": \"stdio\"")
+        if s.command is .Some(cmd) { out.push(", \"command\": ${std.json.encode(cmd)}") }
+        out.push(", \"args\": ${std.json.encode(s.args)}")
+        out.push(", \"env\": ${pairs_json(s.env)}")
+    } else {
+        out.push(", \"type\": ${std.json.encode(s.kind)}")
+        if s.url is .Some(u) { out.push(", \"url\": ${std.json.encode(u)}") }
+        out.push(", \"headers\": ${pairs_json(s.headers)}")
+    }
+    out.push("}")
+    out
+}
+
+fn pairs_json(items: Vec<(str, str)>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first { out.push(", ") }
+        first = false
+        out.push("{\"name\": ${std.json.encode(item.0)}, \"value\": ${std.json.encode(item.1)}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn servers_json(servers: Vec<McpServer>) -> str {
+    let out = "{\n  \"servers\": ["
+    let first = true
+    for s in servers {
+        if !first { out.push(",") }
+        first = false
+        out.push("\n    ")
+        out.push(server_json(s))
+    }
+    out.push("\n  ]\n}\n")
+    out
+}
+
+pub fn save_servers(servers: Vec<McpServer>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = verity.core.config.mcp_path()
+    let home = verity.core.config.home()
+    let _ = try { std.sys.Fs.make_dir_all(home)?; () } catch { _ => () }
+    let text = servers_json(servers)
+    match try std.sys.Fs.write(path, std.bytes.of_str(text)) {
+        .Ok(_) => {
+            verity.core.config.chmod_private(path)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+pub fn to_acp_json(servers: Vec<McpServer>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in servers {
+        if !s.enabled { continue }
+        if s.kind == "stdio" {
+            let cmd = s.command ?? ""
+            let line = "{\"name\": ${std.json.encode(s.name)}, \"command\": ${std.json.encode(cmd)}, \"args\": ${std.json.encode(s.args)}, \"env\": ${pairs_json(s.env)}}"
+            out.push(line)
+        } else {
+            let url = s.url ?? ""
+            let line = "{\"name\": ${std.json.encode(s.name)}, \"type\": ${std.json.encode(s.kind)}, \"url\": ${std.json.encode(url)}, \"headers\": ${pairs_json(s.headers)}}"
+            out.push(line)
+        }
+    }
+    out
+}
+
+pub fn acp_servers_for_session() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    to_acp_json(load_servers())
+}
+
+pub fn preset(id: str) -> Option<McpPreset> {
+    for p in presets() {
+        if p.id == id { return Option.Some(p.clone()) }
+    }
+    .None
+}
+
+fn random_token() -> str needs { std.sys.Clock } {
+    let seed = std.time.wall_ns().to_u64() ^ 0x9e3779b97f4a7c15
+    let rng = std.rand.seeded(seed)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 24 {
+        let v = rng.next()
+        let byte = (v & 0xff).to_u8()
+        out.push_byte(byte)
+        i = i + 1
+    }
+    hex_encode(out.view_of())
+}
+
+fn hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push_byte(digits.byte(hi.to_u64()))
+        out.push_byte(digits.byte(lo.to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn issue_token(preset_id: Option<str>) -> str needs { sql.Db, std.sys.Clock } {
+    let token = random_token()
+    let p = match preset_id { .Some(v) => v, .None => "" }
+    let _ = try { verity.core.store.kv_set("mcp_connect:$token", p)?; () } catch { _ => () }
+    let exp = verity.core.store.now_secs() + 900
+    let _ = try { verity.core.store.kv_set("mcp_connect_exp:$token", "$exp")?; () } catch { _ => () }
+    token
+}
+
+pub fn validate_token(token: str) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    let exp = match try { verity.core.store.kv_get("mcp_connect_exp:$token")? } catch { _ => return .None } {
+        .Some(v) => verity.core.timeutil.parse_num(v) ?? 0,
+        .None => return .None,
+    }
+    if exp < verity.core.store.now_secs() { return .None }
+    let preset_val = try { verity.core.store.kv_get("mcp_connect:$token")? } catch { _ => return .None }
+    match preset_val {
+        .Some(v) => Option.Some(v),
+        .None => Option.None,
+    }
+}
+
+pub fn connect_url(base_url: str, preset_id: Option<str>) -> str needs { sql.Db, std.sys.Clock } {
+    let token = issue_token(preset_id)
+    "${base_url.trim_end()}/connect?t=$token"
+}
+
+pub fn render_connect_page(token: str, preset_id: Option<str>, base_url: str) -> str {
+    let preset_label = match preset_id {
+        .Some(id) => match preset(id) { .Some(p) => p.label, .None => owned(id) },
+        .None => "Custom MCP server".clone(),
+    }
+    "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Connect $preset_label</title><style>body{font-family:system-ui;max-width:640px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}input,button,textarea{font:inherit;padding:.5rem;margin:.25rem 0;width:100%;box-sizing:border-box;background:#222;color:#eee;border:1px solid #444}button{cursor:pointer;background:#2d6a4f;border-color:#2d6a4f}</style></head><body><h1>Connect $preset_label</h1><p>Paste the server details. The token is short-lived and private to your tailnet.</p><form method=\"post\" action=\"/connect?t=$token\"><label>Name</label><input name=\"name\" value=\"$preset_label\" required><label>Type</label><input name=\"type\" value=\"http\" placeholder=\"http|sse|stdio\"><label>URL</label><input name=\"url\" placeholder=\"https://...\"><label>Command (stdio)</label><input name=\"command\" placeholder=\"npx\"><label>Args (space separated)</label><input name=\"args\"><button type=\"submit\">Connect server</button></form></body></html>"
+}
+
+pub fn parse_form_field(body: str, key: str) -> str {
+    for pair in body.split("&") {
+        let kv = pair.split("=")
+        let k = kv.get_view(0) ?? ""
+        if k == key {
+            let raw = owned(kv.get_view(1) ?? "")
+            let decoded = raw.replace("%20", " ").replace("%2F", "/").replace("%3A", ":").replace("+", " ")
+            return owned(decoded)
+        }
+    }
+    ""
+}
+
+pub fn add_from_form(name: str, kind: str, url: str, command: str, args_text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let servers = load_servers()
+    let s = McpServer { name: name.clone(), enabled: true, kind: kind.clone() }
+    if kind == "stdio" {
+        s.command = Option.Some(command.clone())
+        s.args = args_text.split_whitespace().map { a => owned(a) }
+    } else {
+        s.url = Option.Some(url.clone())
+    }
+    let replaced = false
+    for idx in 0..servers.len() {
+        if servers.get_view(idx) is .Some(existing) {
+            if existing.name == s.name {
+                servers[idx] = s.clone()
+                replaced = true
+                break
+            }
+        }
+    }
+    if !replaced { servers.push(s) }
+    save_servers(servers)
+}
+
+pub fn sanitized_servers(servers: Vec<McpServer>) -> Vec<McpServer> {
+    let out = Vec.new<McpServer>()
+    for s in servers {
+        let copy = s.clone()
+        copy.env = Vec.new<(str, str)>()
+        copy.headers = Vec.new<(str, str)>()
+        out.push(copy)
+    }
+    out
+}

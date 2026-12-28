@@ -1,201 +1,108 @@
-# Architecture
+# Blood workspace architecture
 
-## The basic unit
+The Blood implementation is the workspace at the repository root ([README](../README.md)).
+It keeps the same service boundary as the original implementation but
+replaces the desktop clients with a Tailscale-gated web surface.
 
-One teammate bot is:
-
-- a Bot API identity and DM inbox (`bots` table)
-- a per-bot `agent/` workspace under `~/verity/workspaces/<name>/`
-- a `memory.md` file in the DM with the owner
-- a pluggable `Harness` process — `pi`, `echo`, or `acp:<command>`
-- an optional persona prompt
-- a turn loop that listens in the DM, works quietly, and reports back
-
-Direct messages are the primary interface. A new bot begins asleep after
-registration and wakes when the owner first talks to it. The first wake
-writes a soul/skills scaffold into the bot workspace and seeds `memory.md`.
-After that the bot maintains its own workspace and memory.
-
-Multiple bots can coexist in one `verity serve` process. Each bot has an
-independent Telegram update stream and harness subprocesses.
-
-## Why DMs
-
-The DM is already the natural Telegram unit for talking to a bot: it has
-one inbox, one ownership boundary, one memory file, one workspace, and one
-set of notifications. Forum topics add addressing and synchronization
-complexity without improving that model, so they are no longer the primary
-architecture.
-
-The shared substrate is the MTProto user session in `~/verity/tg.session`.
-The bridge uses it to post owner-side text into bot DMs, inspect sender
-identity, fetch unread history across restarts, read memory files, and run
-backup/report flows. Bot API connections are per bot.
-
-## Processes
+## Workspace layout
 
 ```text
-operator / OS service launcher
-    │
-    ▼
-verity supervise                         optional but recommended
-    │ spawns/monitors
-    ▼
-verity serve
-    ├── MTProto user connection          shared owner account
-    ├── Bot API long-poll task           one per bot
-    │       └── turn harness subprocess  pi/echo/ACP, one per turn
-    ├── backup loop                      every six hours
-    ├── report loop                      periodic self-reflection posts
-    └── optional JSON API                localhost bearer-token control API
+./
+  workspace.blood            # members, toolchain pin, capability grants
+  package.lock               # pinned Blood packages
+  scripts/check.sh           # blood check + blood test (used by CI)
+  packages/verity-core/      # library: all runtime behavior
+    src/
+      config.blood           # config.toml, settings registry, home paths
+      store.blood            # SQLite: bots, memory, kv, reminders schema
+      reminders.blood        # one-shot/recurring reminder parsing + delivery rows
+      history.blood          # Markdown transcript, daily files, compaction, search
+      botapi.blood           # Telegram Bot API client (messages, reactions, uploads)
+      harness.blood          # echo/pi/ACP provider selection + system prompt
+      acp.blood              # ACP JSON-RPC over stdio, persistent sessions, drafts
+      bridge.blood           # per-bot lanes, turns, markers, recovery, web chat
+      turn_coord.blood       # burst coalescing and quiet-window timing
+      mcp.blood              # mcp.json, ACP server JSON, connect links/pages
+      voice.blood            # ffmpeg conversion + transcription backends
+      webhooks.blood         # signed webhook parsing and prompt formatting
+      liveness.blood         # heartbeats and restart/asleep flags
+      supervisor.blood       # serve child supervision, backoff, crash reports
+      web.blood              # HTTP/1.1 dashboard and JSON API
+      tailscale.blood        # `tailscale serve` lifecycle
+      pfp.blood              # deterministic avatar PNG rendering
+      backup.blood           # 7z/tar archive creation and Bot API upload
+      reply.blood            # split bubbles, Markdown chunking
+      exec.blood             # child-process capture helpers
+      timeutil.blood         # civil-date math and local time formatting
+    tests.blood              # core unit tests
+    marker_parity_tests.blood# Rust bridge marker-parity cases
+    fixtures/marker_parity.md# human-readable marker fixture
+  packages/verity-cli/       # `verity` binary: command parsing and wiring
+    src/main.blood
 ```
 
-`serve` is deliberately simple. `supervise` is a portable wrapper around
-it: it restarts crashed children with backoff, checks the heartbeat file,
-honors the asleep flag, reacts to restart requests, and optionally runs
-self-update. It does not require systemd.
+## Runtime composition
 
-Any OS launcher can autostart `verity supervise`: systemd, launchd,
-Windows Task Scheduler, tmux, Docker, or a manually managed process.
-Linux systemd units from older installations still work; systemd is now a
-compatibility path rather than a hard dependency.
+`verity-cli` is the composition root. It provides the Blood host services and
+opens SQLite with `sql.sqlite.Open` before calling into `verity-core`:
 
-## Turn lifecycle
+- `serve` opens the database and runs `bridge.serve`.
+- `supervise` opens the database and runs `supervisor.run`, which spawns and
+  monitors `serve` as a child process.
+- `web` opens the database and runs `web.serve`; when enabled it also calls
+  `tailscale serve --bg --https=443 http://127.0.0.1:<port>`.
+- One-shot commands (`bot`, `settings`, `say`, `send`, `backup`, `history`,
+  `clear`, `reset`) open the same database and use the same core services.
 
-1. A bot update arrives in its DM.
-2. Noise such as progress chatter is suppressed.
-3. Interrupts (`stop`, `undo`, `wait`, `/name`) are handled specially.
-4. Ordinary text/media becomes a turn and is stored durably in SQLite
-   before work starts.
-5. If another turn is active, the new turn waits in the per-bot queue.
-6. The bridge builds a prompt containing persona, memory, wake context,
-   DM transcript context, and the user's request.
-7. A harness subprocess starts in the bot workspace.
-8. Agent output is parsed for control markers. Ordinary assistant output
-   is not relayed while work is running.
-9. `:::endprogress:::` posts the user-facing completion message. Timeout
-   or process exit without the marker posts an interrupted/degraded
-   completion instead.
-10. Completion, interrupt state, stdout tails, and progress checkpoints
-    are persisted so restarts can recover honestly.
+Core functions receive shared services explicitly through Blood's `needs`
+mechanism (`sql.Db`, `http.Client`, `std.sys.Process`, `std.sys.Clock`,
+`std.sys.Fs`, `std.sys.Env`, `std.sys.Stdio`). There is no ambient global
+state; the database path and configuration home are derived from
+`VERITY_HOME` or `~/verity`.
 
-Turns are globally semaphore-limited. On boot, interrupted turns are
-requeued; unread DM history is reconciled against SQLite so messages
-received while the bridge was down are not lost.
+## Turn flow
 
-## Control markers
+1. `bridge.serve` starts one lane per registered bot (and watches for new
+   bots). Each lane is a poller task plus a worker task sharing a
+   `turn_coord.blood` coordinator: owner messages are coalesced, an in-flight
+   generation is interrupted by newer messages, and the combined batch runs
+   after the 5s quiet window (10s while the owner is typing, when a typing
+   signal is available).
+2. Messages are preprocessed (voice download/transcription, captions, quotes)
+   and recorded in `kv` as pending turns for crash recovery.
+3. `bridge.run_turn` builds a `TurnContext` (`harness.blood`) from memory,
+   active reminders, teammates, workspace history, and MCP servers.
+4. `harness.run` dispatches to echo, `pi`, or the ACP client. ACP handles
+   initialize, persistent per-`(spec, bot)` session reuse, model/reasoning
+   config options, permission requests, streamed chunks (with optional native
+   draft streaming), and silence-based timeouts. The first turn of a session
+   carries the full system prompt; later turns send only the new message.
+5. `extract_markers` strips and parses `:::` control lines while leaving
+   fenced code untouched. The bridge then applies memory, reminders, helpers,
+   MCP links, backups, avatar regeneration (`:::pfp:::`), teammate handoffs,
+   bot registration, and destructive confirmation quizzes.
+6. Replies are split into bubbles and sent with Bot API `sendMessage`
+   (legacy Markdown, falling back to plain text), then appended to Markdown
+   history. The rich-message endpoint was intentionally not used after it was
+   observed returning `ok` without delivering to the chat.
 
-Markers are parsed even when they appear inside fenced code blocks:
+## Web surface
 
-- `:::progress ...:::` updates progress state
-- `:::endprogress:::` posts completion text
-- `:::restart:::` exits the bridge so the supervisor/service can restart it
-- `:::shutdown:::` writes the asleep flag and exits deliberately
-- `:::backup:::` requests an immediate backup sync
-- `:::report ...:::` posts a status digest as the bot
-- `:::typing-start:::` / `:::typing-stop:::` controls typing state
-- `:::notify:::` requests a phone notification
+`web.blood` is a small raw HTTP/1.1 server on `web_bind` (default
+`127.0.0.1:7743`). It serves the chat/status/settings dashboard and JSON routes
+(`/api/chat`, `/api/status`, `/api/settings`, `/api/history`,
+`/api/reminders`, `/api/webhook`, `/connect`). It makes no attempt to bind
+publicly; `tailscale.blood` owns exposing it only to the tailnet through
+`tailscale serve`.
 
-Because model output is untrusted, destructive host actions are not direct
-Telegram commands. They require a human confirmation quiz. ACP permission
-prompts are auto-approved with the most permissive `allow_*` choice. This
-is intentional for autonomous operation and means the harness effectively
-has host-level authority; deployment should sandbox it accordingly.
+## State and privacy
 
-## Harnesses
+`config.toml`, `state.sqlite`, `mcp.json`, `bots/<slug>/history/`,
+`backups/`, `deaths/`, and `.state/` live under the verity home. Credentials
+are masked in settings output, and files holding secrets are chmodded `600`
+where possible. The repository remains public; runtime data is gitignored.
 
-`Harness::Pi` runs the `pi` coding agent with the isolated `~/verity/pi`
-home. That home is bootstrapped by `pi boot`, including pi telegram skills
-and API-key propagation from the outer pi installation when available.
+## Verification
 
-`Harness::Echo` is a deterministic smoke-test harness.
-
-`Harness::Acp` runs any Agent Client Protocol command. It initializes an
-ACP session in the bot workspace, streams prompts, accepts permission
-requests automatically, and collects assistant output.
-
-Media and files are downloaded into `inbox/` in the bot workspace and
-referenced from the prompt as local paths.
-
-## State and recovery
-
-SQLite (`~/verity/state.sqlite`) is the source of truth for:
-
-- roster metadata
-- active, queued, interrupted, and completed turns
-- interrupt flags
-- progress checkpoints
-- backup bookkeeping
-
-Files under `~/verity` hold the MTProto session, configuration, workspaces,
-and logs. `~/.local/state/verity-heartbeat.json` records process liveness;
-`~/.local/state/verity-asleep` records intentional shutdown;
-`~/.local/state/verity-restart` is a one-shot portable restart request.
-
-The supervisor uses heartbeat age plus PID matching. A missing or malformed
-heartbeat is not enough to kill a child because boot may legitimately take
-time. A stale heartbeat belonging to the supervised child is treated as a
-wedged process and killed.
-
-## Backups and setup keys
-
-Regular backups are plain, unencrypted 7z archives by design. They include the
-MTProto session, bot tokens, roster, workspace memory, and selected extra
-dotfiles, and are uploaded to the owner's DM with the lead bot every six
-hours while `serve` runs. Verity treats Telegram as the transport/storage
-boundary for this flow, but the archive content is still extremely
-sensitive: possession of a backup file is possession of the account session
-and bot tokens.
-
-Restores use a staging directory and rollback copy. Legacy sensitive files
-keep owner-only permissions where the platform supports them. Restored
-systemd units are enabled only when systemd exists; absence of systemd is
-not a restore failure.
-
-Setup keys are separate and encrypted. They exist for machine-to-machine
-handoff: the source encrypts a small archive with a user-entered password,
-uploads it through the lead bot, and prints a `vsk1.` key containing both
-the password and file reference. The target passes that key to
-`verity --setupkey`, which downloads and decrypts the archive. The key is
-therefore a full credential even though the archive itself is encrypted.
-
-## Self-update
-
-`verity self-update`:
-
-1. resolves the repo (`VERITY_REPO`, then `~/verity`)
-2. refuses dirty or detached/non-main states
-3. fetches `origin/main`
-4. fast-forwards only
-5. rebuilds release binaries
-6. asks the active runtime to recycle
-
-On systemd systems it first tries `systemctl --user try-restart
-verity.service`. Without systemd it writes the portable restart request.
-`verity supervise` consumes that file, kills the serve child, and starts a
-new one. `VERITY_SERVE_BIN` can point the supervisor at the rebuilt release
-binary when the supervisor itself is a stable copy outside `target/`, which
-is especially important on Windows.
-
-## Interfaces beyond the bridge
-
-- `android/` is a native TDLib Android client and talks to Telegram
-  directly. It does not need the bridge JSON API.
-- `crates/verity-core/src/api.rs` is an optional localhost/bearer-token
-  JSON control API for companion tooling.
-- the deterministic avatar renderer lives in
-  [BallsMaker](https://github.com/Coobyk/ballsmaker), with a browser demo at
-  <https://balls.coobyk.com>.
-- `windows/Verity.WinUI` is the native WinUI 3 Windows shell. It owns only
-  presentation and talks to `crates/verity-winui-host` over newline-delimited
-  JSON; the host owns Telegram, sessions, configuration, and roster state.
-- `crates/verity-gui` is the cross-platform Rune GPU-rendered desktop
-  client. It uses `verity-core` directly rather than the WinUI JSON-lines
-  host. Its interface covers Telegram onboarding, a first-run wizard that
-  sets up the main agent (harness detection/install and DM bootstrap —
-  further agents are created by prompting that agent), Grok Bot-inspired
-  dark styling with BallsMaker avatars, file/photo attachments uploaded
-  over MTProto, and math rendering;
-  `--snap` and `--tree` run the UI headlessly for verification.
-- `crates/verity-math` renders LaTeX through Typst/mitex and exposes the
-  renderer to Android through JNI.
+`scripts/check.sh` runs `blood check` and `blood test`. GitHub Actions executes
+the same script on every push/PR via `.github/workflows/blood.yml`.

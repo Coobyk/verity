@@ -1,0 +1,288 @@
+namespace verity.core.history
+
+pub const LATEST_HEADER: str = "# Latest conversation"
+pub const ENTRY_PREFIX: str = "<!-- verity-entry:"
+
+@derive(std.Json, std.Eq)
+pub struct SearchHit {
+    pub path: str,
+    pub line: u64,
+    pub snippet: str,
+}
+
+pub fn latest_path(root: str) -> str { "$root/latest.md" }
+
+pub fn daily_path(root: str, year: i32, month: u8, day: u8) -> str {
+    let y = verity.core.timeutil.pad4(year.to_i64())
+    let m = verity.core.timeutil.pad2(month.to_u64())
+    let d = verity.core.timeutil.pad2(day.to_u64())
+    "$root/$y/$m/$y-$m-$d.md"
+}
+
+pub fn weekly_summary_path(root: str, iso_year: i32, iso_week: u32) -> str {
+    let y = verity.core.timeutil.pad4(iso_year.to_i64())
+    "$root/summaries/$y-W${verity.core.timeutil.pad2(iso_week.to_u64())}.md"
+}
+
+pub fn monthly_summary_path(root: str, month: u8) -> str {
+    "$root/summaries/${verity.core.timeutil.month_name_lower(month)}.md"
+}
+
+fn ensure_parent(path: str) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if parent != "" {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; () } catch { _ => () }
+    }
+}
+
+fn append_markdown(path: str, header: str, entry: str) needs { std.sys.Fs } {
+    ensure_parent(path)
+    let existing = if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.read_text(path) ?? ""
+    } else {
+        ""
+    }
+    let out = std.bytes.Bytes.new()
+    if existing.trim().len() == 0 {
+        out.push_str(header)
+        out.push_str("\n\n")
+    } else {
+        out.push_str(existing)
+        if !existing.ends_with("\n") { out.push_str("\n") }
+        out.push_str("\n")
+    }
+    out.push_str(entry)
+    let _ = try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?; () } catch { _ => () }
+}
+
+fn clean_label(label: str) -> str {
+    std.text.join(label.split_whitespace(), " ")
+}
+
+fn normalize_text(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+fn format_entry(now_secs: i64, user_label: str, user_text: str, bot_label: str, bot_text: str) -> str {
+    let days = now_secs / 86400
+    let secs_of_day = verity.core.timeutil.mod_pos(now_secs, 86400)
+    let (y, m, d) = verity.core.timeutil.civil_from_days(days)
+    let date_text = verity.core.timeutil.format_date(y, m, d)
+    let time_text = verity.core.timeutil.format_time((secs_of_day / 3600).to_u8(), ((secs_of_day % 3600) / 60).to_u8(), (secs_of_day % 60).to_u8())
+    "${ENTRY_PREFIX}${date_text}T${time_text}Z -->\n## $date_text $time_text UTC\n\n**${clean_label(user_label)}**\n\n${normalize_text(user_text)}\n\n**${clean_label(bot_label)}**\n\n${normalize_text(bot_text)}\n"
+}
+
+pub fn append_turn(root: str, now_secs: i64, user_label: str, user_text: str, bot_label: str, bot_text: str) -> bool needs { std.sys.Fs } {
+    let days = now_secs / 86400
+    let (y, m, d) = verity.core.timeutil.civil_from_days(days)
+    let entry = format_entry(now_secs, user_label, user_text, bot_label, bot_text)
+    let daily = daily_path(root, y, m, d)
+    let date_header = "# ${verity.core.timeutil.format_date(y, m, d)}"
+    append_markdown(daily, date_header, entry)
+    let latest = latest_path(root)
+    append_markdown(latest, LATEST_HEADER, entry)
+    let content = std.sys.Fs.read_text(latest) ?? ""
+    content.len() > 6000 || content.lines().len() > 120
+}
+
+pub fn read_latest(root: str, max_chars: u64) -> str needs { std.sys.Fs } {
+    if max_chars == 0 { return "" }
+    let path = latest_path(root)
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
+    let content = std.sys.Fs.read_text(path) ?? ""
+    let total: u64 = 0
+    for c in content.chars() { total = total + 1 }
+    if total <= max_chars { return content.clone() }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for c in content.chars() {
+        count = count + 1
+        if count > total - max_chars {
+            // Re-encode the code point (ASCII fast path, UTF-8 otherwise).
+            if c < 128 { out.push_byte(c.to_u8()) }
+            else if c < 2048 {
+                out.push_byte((192 + (c >> 6)).to_u8())
+                out.push_byte((128 + (c & 63)).to_u8())
+            } else if c < 65536 {
+                out.push_byte((224 + (c >> 12)).to_u8())
+                out.push_byte((128 + ((c >> 6) & 63)).to_u8())
+                out.push_byte((128 + (c & 63)).to_u8())
+            } else {
+                out.push_byte((240 + (c >> 18)).to_u8())
+                out.push_byte((128 + ((c >> 12) & 63)).to_u8())
+                out.push_byte((128 + ((c >> 6) & 63)).to_u8())
+                out.push_byte((128 + (c & 63)).to_u8())
+            }
+        }
+    }
+    out.to_str() ?? content
+}
+
+fn split_entries(content: str) -> Vec<str> {
+    let entries = Vec.new<str>()
+    let current = std.bytes.Bytes.new()
+    let started = false
+    for line in content.lines() {
+        if line.starts_with(ENTRY_PREFIX) {
+            if started {
+                entries.push(current.to_str() ?? "")
+                current = std.bytes.Bytes.new()
+            }
+            started = true
+        }
+        if started {
+            current.push_str(line)
+            current.push_str("\n")
+        }
+    }
+    if started && current.len() > 0 {
+        entries.push(current.to_str() ?? "")
+    }
+    entries
+}
+
+pub fn compact_latest(root: str, keep_recent: u64) needs { std.sys.Fs } {
+    let path = latest_path(root)
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let content = std.sys.Fs.read_text(path) ?? ""
+    let entries = split_entries(content)
+    if entries.len() <= keep_recent { return }
+    let keep = keep_recent
+    let drop_count = entries.len() - keep
+    let out = std.bytes.Bytes.new()
+    out.push_str(LATEST_HEADER)
+    out.push_str("\n\n")
+    if drop_count > 0 {
+        out.push_str("## Earlier conversation summary\n\n")
+        let summarized: u64 = 0
+        for entry in entries {
+            if summarized < drop_count {
+                // One compact bullet per dropped turn, bounded to keep the file small.
+                let first_meaningful = ""
+                for line in entry.lines() {
+                    let t = line.trim()
+                    if t.len() > 0 && !t.starts_with(ENTRY_PREFIX) && !t.starts_with("## ") && !t.starts_with("**") {
+                        first_meaningful = t
+                        break
+                    }
+                }
+                out.push_str("- ")
+                let snippet = if first_meaningful.len() > 160 { first_meaningful[0..160].clone() } else { first_meaningful.clone() }
+                out.push_str(snippet)
+                out.push_str("\n")
+                summarized = summarized + 1
+            } else {
+                out.push_str("\n")
+                out.push_str(entry.trim_end())
+                out.push_str("\n")
+            }
+        }
+        out.push_str("\n")
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?; () } catch { _ => () }
+}
+
+fn collect_markdown(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for e in entries {
+        let name = e.name.clone()
+        let path = "$dir/$name"
+        match e.kind {
+            .Dir => collect_markdown(path, mut out),
+            .File => {
+                if name.ends_with(".md") { out.push(path) }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn search(root: str, query: str, limit: u64) -> Vec<SearchHit> needs { std.sys.Fs } {
+    if query.len() == 0 || limit == 0 { return Vec.new<SearchHit>() }
+    let files = Vec.new<str>()
+    collect_markdown(root, mut files)
+    files.sort()
+    let needle = std.text.lower(query)
+    let hits = Vec.new<SearchHit>()
+    for path in files {
+        let content = std.sys.Fs.read_text(path) ?? ""
+        let line_no: u64 = 0
+        for line in content.lines() {
+            line_no = line_no + 1
+            if std.text.lower(line).contains(needle) {
+                hits.push(SearchHit { path: path.clone(), line: line_no, snippet: make_snippet(line, query) })
+                if hits.len() == limit { return hits }
+            }
+        }
+    }
+    hits
+}
+
+fn make_snippet(line: str, query: str) -> str {
+    let t = line.trim()
+    if t.len() <= 200 { return t.clone() }
+    let lower = std.text.lower(t)
+    let needle = std.text.lower(query)
+    // find byte offset (ASCII-safe fallback)
+    let idx = utf8_byte_index(lower, needle)
+    let start = if idx > 80 { idx - 80 } else { 0 }
+    let end = if start + 200 < t.len() { start + 200 } else { t.len() }
+    let s = std.text.floor_char_boundary(t, start)
+    let e = std.text.floor_char_boundary(t, end)
+    t[s..e].clone()
+}
+
+fn utf8_byte_index(haystack: str, needle: str) -> u64 {
+    // str.find returns byte offset and fails NotFound; default to 0.
+    try { haystack.find(needle)? } catch { _ => 0 }
+}
+
+pub fn collect_week_days(root: str, iso_year: i32, iso_week: u32) -> str needs { std.sys.Fs } {
+    // Determine the Monday of the requested ISO week.
+    let jan4 = verity.core.timeutil.days_from_civil(iso_year, 1, 4)
+    let jan4_wd = verity.core.timeutil.weekday(jan4).to_i64()
+    let iso_wd = if jan4_wd == 0 { 7 } else { jan4_wd }
+    let monday = jan4 - (iso_wd - 1) + (iso_week.to_i64() - 1) * 7
+    let out = ""
+    let i: i64 = 0
+    while i < 7 {
+        let (y, m, d) = verity.core.timeutil.civil_from_days(monday + i)
+        let path = daily_path(root, y, m, d)
+        if std.sys.Fs.exists(path) ?? false {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            if text.len() > 0 {
+                out.push("\n")
+                out.push(text)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn collect_month_days(root: str, year: i32, month: u8) -> str needs { std.sys.Fs } {
+    let out = ""
+    let days: u8 = if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 { 31 }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+        else if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 }
+        else { 28 }
+    let d: u8 = 1
+    while d <= days {
+        let path = daily_path(root, year, month, d)
+        if std.sys.Fs.exists(path) ?? false {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            if text.len() > 0 {
+                out.push("\n")
+                out.push(text)
+            }
+        }
+        d = d + 1
+    }
+    out
+}
+
+pub fn write_summary(path: str, summary: str) needs { std.sys.Fs } {
+    ensure_parent(path)
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(summary))?; () } catch { _ => () }
+}

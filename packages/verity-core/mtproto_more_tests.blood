@@ -1,0 +1,13 @@
+namespace verity.core.mtproto_more_tests
+
+test "reaction and upload builder layouts" {
+    let r = verity.core.mtproto_tl.build_send_reaction(7, 9, 11, "👍")
+    assert r.len() > 4
+    assert r[0] == 0xd4 && r[1] == 0x78 && r[2] == 0x0d && r[3] == 0xd3
+    let f = verity.core.mtproto_tl.build_save_file_part(1, 0, [1u8, 2, 3].to_vec())
+    assert f[0] == 0x21 && f[1] == 0xa6 && f[2] == 0x04 && f[3] == 0xb3
+    let g = verity.core.mtproto_tl.build_save_big_file_part(1, 0, 1, [1u8].to_vec())
+    assert g[0] == 0x3d && g[1] == 0x67 && g[2] == 0x7b && g[3] == 0xde
+    let m = verity.core.mtproto_tl.build_send_file(7, 9, 1, 1, "a.txt", "text/plain", "cap", 5)
+    assert m[0] == 0x7f && m[1] == 0xe7 && m[2] == 0x30 && m[3] == 0x03
+}

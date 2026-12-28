@@ -1,0 +1,200 @@
+namespace verity.core.mtproto_msg
+
+// MTProto 2.0 encrypted-message layer: auth_key_id + msg_key + AES-256-IGE
+// around the salt/session_id/msg_id/seq_no/len/body/padding plaintext.
+
+pub struct Message {
+    pub salt: i64 = 0
+    pub session_id: i64 = 0
+    pub msg_id: i64 = 0
+    pub seq_no: i32 = 0
+    pub body: Vec<u8> = Vec.new<u8>()
+}
+
+const ID_LEN: u64 = 8
+const MSG_KEY_LEN: u64 = 16
+const HEADER_LEN: u64 = ID_LEN + MSG_KEY_LEN
+
+fn bytes_of(move b: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn slice_vec(src: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = from
+    while i < to {
+        out.push(src[i])
+        i = i + 1
+    }
+    out
+}
+
+fn push_range(mut out: std.bytes.Bytes, src: Vec<u8>, from: u64, to: u64) {
+    let i: u64 = from
+    while i < to {
+        out.push_byte(src[i])
+        i = i + 1
+    }
+}
+
+fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn read_u32(buf: Vec<u8>, at: u64) -> u32 {
+    buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24)
+}
+
+fn read_u64(buf: Vec<u8>, at: u64) -> u64 {
+    read_u32(buf, at).to_u64() | (read_u32(buf, at + 4).to_u64() << 32)
+}
+
+// auth_key_id = sha1(auth_key)[12..20].
+pub fn auth_key_id(auth_key: Vec<u8>) -> Vec<u8> {
+    let h = std.crypto.sha1(auth_key)
+    let out = Vec.new<u8>()
+    let i: u64 = 12
+    while i < 20 {
+        out.push(h[i])
+        i = i + 1
+    }
+    out
+}
+
+// msg_key = sha256(auth_key[88+x..120+x] || plaintext)[8..24].
+fn msg_key_for(auth_key: Vec<u8>, plaintext: Vec<u8>, x: u64) -> Vec<u8> {
+    let input = std.bytes.Bytes.new()
+    push_range(mut input, auth_key, 88 + x, 120 + x)
+    input.push_bytes(plaintext.view_of())
+    let h = std.crypto.sha256(bytes_of(move input))
+    let out = Vec.new<u8>()
+    let i: u64 = 8
+    while i < 24 {
+        out.push(h[i])
+        i = i + 1
+    }
+    out
+}
+
+fn derive_keys(auth_key: Vec<u8>, msg_key: Vec<u8>, x: u64) -> (Vec<u8>, Vec<u8>) {
+    let ha = std.bytes.Bytes.new()
+    ha.push_bytes(msg_key.view_of())
+    push_range(mut ha, auth_key, x, x + 36)
+    let a = std.crypto.sha256(bytes_of(move ha))
+    let hb = std.bytes.Bytes.new()
+    push_range(mut hb, auth_key, 40 + x, 76 + x)
+    hb.push_bytes(msg_key.view_of())
+    let b = std.crypto.sha256(bytes_of(move hb))
+    let aes_key = Vec.new<u8>()
+    let i1: u64 = 0
+    while i1 < 8 {
+        aes_key.push(a[i1])
+        i1 = i1 + 1
+    }
+    let i2: u64 = 8
+    while i2 < 24 {
+        aes_key.push(b[i2])
+        i2 = i2 + 1
+    }
+    let i3: u64 = 24
+    while i3 < 32 {
+        aes_key.push(a[i3])
+        i3 = i3 + 1
+    }
+    let aes_iv = Vec.new<u8>()
+    let j1: u64 = 0
+    while j1 < 8 {
+        aes_iv.push(b[j1])
+        j1 = j1 + 1
+    }
+    let j2: u64 = 8
+    while j2 < 24 {
+        aes_iv.push(a[j2])
+        j2 = j2 + 1
+    }
+    let j3: u64 = 24
+    while j3 < 32 {
+        aes_iv.push(b[j3])
+        j3 = j3 + 1
+    }
+    (aes_key, aes_iv)
+}
+
+fn build_plaintext(salt: i64, session_id: i64, msg_id: i64, seq_no: i32, body: Vec<u8>) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } {
+    let base_len = 32 + body.len()
+    let pad_len = 12 + ((16 - ((base_len + 12) % 16)) % 16)
+    let pad = verity.core.mtproto.random_bytes(pad_len)
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(salt.to_u64())
+    out.push_u64_le(session_id.to_u64())
+    out.push_u64_le(msg_id.to_u64())
+    out.push_u32_le(seq_no.to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.push_bytes(pad.view_of())
+    bytes_of(move out)
+}
+
+fn encrypt_with_x(auth_key: Vec<u8>, salt: i64, session_id: i64, msg_id: i64, seq_no: i32, body: Vec<u8>, x: u64) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } {
+    let plain = build_plaintext(salt, session_id, msg_id, seq_no, body)
+    let key = msg_key_for(auth_key, plain, x)
+    let k = derive_keys(auth_key, key, x)
+    let cipher = verity.core.aes.ige_encrypt(plain, k.0, k.1)
+    let out = std.bytes.Bytes.new()
+    let id = auth_key_id(auth_key)
+    out.push_bytes(id.view_of())
+    out.push_bytes(key.view_of())
+    out.push_bytes(cipher.view_of())
+    bytes_of(move out)
+}
+
+fn decrypt_with_x(auth_key: Vec<u8>, payload: Vec<u8>, x: u64) -> Option<Message> {
+    if auth_key.len() < 120 + x { return Option.None }
+    if payload.len() < HEADER_LEN + 16 { return Option.None }
+    if (payload.len() - HEADER_LEN) % 16 != 0 { return Option.None }
+    let id = auth_key_id(auth_key)
+    if !bytes_equal(id, slice_vec(payload, 0, ID_LEN)) { return Option.None }
+    let sent_key = slice_vec(payload, ID_LEN, HEADER_LEN)
+    let cipher = slice_vec(payload, HEADER_LEN, payload.len())
+    let k = derive_keys(auth_key, sent_key, x)
+    let plain = verity.core.aes.ige_decrypt(cipher, k.0, k.1)
+    if plain.len() < 32 { return Option.None }
+    let want_key = msg_key_for(auth_key, plain, x)
+    if !bytes_equal(want_key, sent_key) { return Option.None }
+    let body_len = read_u32(plain, 28).to_u64()
+    if 32 + body_len > plain.len() { return Option.None }
+    if plain.len() - 32 - body_len < 12 { return Option.None }
+    Option.Some(Message {
+        salt: read_u64(plain, 0).to_i64(),
+        session_id: read_u64(plain, 8).to_i64(),
+        msg_id: read_u64(plain, 16).to_i64(),
+        seq_no: read_u32(plain, 24).to_i32(),
+        body: slice_vec(plain, 32, 32 + body_len),
+    })
+}
+
+// Client -> server direction (x = 0).
+pub fn encrypt_message(auth_key: Vec<u8>, salt: i64, session_id: i64, msg_id: i64, seq_no: i32, body: Vec<u8>) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } {
+    encrypt_with_x(auth_key, salt, session_id, msg_id, seq_no, body, 0)
+}
+
+// Server -> client direction (x = 8).
+pub fn encrypt_server_message(auth_key: Vec<u8>, salt: i64, session_id: i64, msg_id: i64, seq_no: i32, body: Vec<u8>) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } {
+    encrypt_with_x(auth_key, salt, session_id, msg_id, seq_no, body, 8)
+}
+
+// Decrypt a server -> client payload (x = 8); None on any mismatch.
+pub fn decrypt_message(auth_key: Vec<u8>, payload: Vec<u8>) -> Option<Message> {
+    decrypt_with_x(auth_key, payload, 8)
+}
+
+// Decrypt a client -> server payload (x = 0); None on any mismatch.
+pub fn decrypt_client_message(auth_key: Vec<u8>, payload: Vec<u8>) -> Option<Message> {
+    decrypt_with_x(auth_key, payload, 0)
+}

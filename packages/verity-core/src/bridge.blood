@@ -1,0 +1,1383 @@
+namespace verity.core.bridge
+
+pub struct Hello {
+    pub ok: bool,
+}
+
+pub struct Markers {
+    pub remember: Vec<(str, str)>,
+    pub tell: Vec<(str, str)>,
+    pub spawn: Vec<(str, str)>,
+    pub bot_new: Vec<(str, str, str, Option<str>)>,
+    pub backup: bool,
+    pub cmds: Vec<str>,
+    pub exit: Option<str>,
+    pub silent: bool,
+    pub remind: Vec<(str, str)>,
+    pub remind_cancel: Vec<i64>,
+    pub mcp_link: Vec<Option<str>>,
+    pub pfp: Option<u64>,
+}
+
+pub struct TurnOutcome {
+    pub helpers: bool,
+    pub exit: Option<str>,
+    pub cancelled: bool = false,
+}
+
+/// One `:::spawn:::` helper job, prepared before the parallel fan-out.
+struct HelperJob {
+    pub label: str
+    pub task: str
+    pub ctx: verity.core.harness.TurnContext
+    pub provider: verity.core.harness.Provider
+    pub key: str
+}
+
+pub fn empty_markers() -> Markers {
+    Markers {
+        remember: Vec.new<(str, str)>(),
+        tell: Vec.new<(str, str)>(),
+        spawn: Vec.new<(str, str)>(),
+        bot_new: Vec.new<(str, str, str, Option<str>)>(),
+        backup: false,
+        cmds: Vec.new<str>(),
+        exit: .None,
+        silent: false,
+        remind: Vec.new<(str, str)>(),
+        remind_cancel: Vec.new<i64>(),
+        mcp_link: Vec.new<Option<str>>(),
+        pfp: Option.None,
+    }
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+fn now_secs() -> i64 needs { std.sys.Clock } {
+    verity.core.store.now_secs()
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => Option.None }
+}
+
+// --- Markers ------------------------------------------------------------
+
+fn fence_open(line: str) -> Option<(str, u64)> {
+    let t = line
+    let spaces: u64 = 0
+    while spaces < t.len() && t.byte(spaces) == 32 { spaces = spaces + 1 }
+    if spaces > 3 { return .None }
+    let rest = t[spaces..t.len()]
+    if rest.len() < 3 { return .None }
+    let ch = rest.byte(0)
+    if ch != 96 && ch != 126 { return .None }
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == ch { n = n + 1 }
+    if n < 3 { return .None }
+    Option.Some((if ch == 96 { "`" } else { "~" }, n))
+}
+
+fn fence_closes(line: str, fence: str, count: u64) -> bool {
+    let spaces: u64 = 0
+    while spaces < line.len() && line.byte(spaces) == 32 { spaces = spaces + 1 }
+    if spaces > 3 { return false }
+    let rest = line[spaces..line.len()]
+    if rest.len() < count { return false }
+    let ch = rest.byte(0)
+    let want: u8 = if fence == "`" { 96 } else { 126 }
+    if ch != want { return false }
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == ch { n = n + 1 }
+    if n < count { return false }
+    let tail = rest[n..rest.len()]
+    tail.trim().len() == 0
+}
+
+fn trim_leading_colons(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 58 || s.byte(i) == 32) { i = i + 1 }
+    owned(s[i..s.len()])
+}
+
+pub fn extract_markers(reply: str) -> (str, Markers) {
+    let kept = Vec.new<str>()
+    let markers = empty_markers()
+    let fence: Option<(str, u64)> = .None
+    for line in reply.lines() {
+        if fence is .Some(f) {
+            if fence_closes(line, f.0, f.1) { fence = .None }
+            kept.push(owned(line))
+            continue
+        }
+        let open = fence_open(line)
+        if open is .Some(f) {
+            fence = Option.Some(f)
+            kept.push(owned(line))
+            continue
+        }
+        let t = line.trim()
+        if t.starts_with(":::") && t.ends_with(":::") && t.len() > 6 {
+            let inner = t[3..t.len() - 3].trim()
+            if std.text.lower(inner) == "split" {
+                kept.push(owned(line))
+                continue
+            }
+            let verb = owned(inner)
+            let rest = owned("")
+            for idx in 0..inner.len() {
+                let b = inner.byte(idx)
+                if b == 32 || b == 58 {
+                    verb = owned(inner[0..idx])
+                    rest = trim_leading_colons(inner[idx + 1..inner.len()])
+                    break
+                }
+            }
+            let rest_trim = rest.trim()
+            match verb {
+                "remember" => {
+                    let eq = try { rest_trim.find("=")? } catch { _ => rest_trim.len() }
+                    if eq < rest_trim.len() {
+                        let k = owned(rest_trim[0..eq].trim())
+                        let v = owned(rest_trim[eq + 1..rest_trim.len()].trim())
+                        if k.len() > 0 && v.len() > 0 { markers.remember.push((k, v)) }
+                    }
+                }
+                "tell" => {
+                    let colon = try { rest_trim.find(":")? } catch { _ => rest_trim.len() }
+                    if colon < rest_trim.len() {
+                        let n = owned(rest_trim[0..colon].trim())
+                        let m = owned(rest_trim[colon + 1..rest_trim.len()].trim())
+                        if n.len() > 0 && m.len() > 0 { markers.tell.push((n, m)) }
+                    }
+                }
+                "spawn" => {
+                    let colon = try { rest_trim.find(":")? } catch { _ => rest_trim.len() }
+                    if colon < rest_trim.len() {
+                        let n = owned(rest_trim[0..colon].trim())
+                        let m = owned(rest_trim[colon + 1..rest_trim.len()].trim())
+                        if n.len() > 0 && m.len() > 0 { markers.spawn.push((n, m)) }
+                    }
+                }
+                "backup" => markers.backup = true,
+                "clear" | "clearchat" | "reset" => markers.cmds.push(owned(verb)),
+                "shutdown" => markers.exit = Option.Some("shutdown".clone()),
+                "restart" => markers.exit = Option.Some("restart".clone()),
+                "silent" => markers.silent = true,
+                "remind" => {
+                    let bar = try { rest_trim.find("|")? } catch { _ => rest_trim.len() }
+                    if bar < rest_trim.len() {
+                        let when = owned(rest_trim[0..bar].trim())
+                        let msg = owned(rest_trim[bar + 1..rest_trim.len()].trim())
+                        if when.len() > 0 && msg.len() > 0 { markers.remind.push((when, msg)) }
+                    }
+                }
+                "remind_cancel" => {
+                    if verity.core.timeutil.parse_num(rest_trim) is .Some(id) { markers.remind_cancel.push(id) }
+                }
+                "mcp_link" => {
+                    if rest_trim.len() > 0 { markers.mcp_link.push(Option.Some(owned(rest_trim))) }
+                    else { markers.mcp_link.push(Option.None) }
+                }
+                "pfp" => {
+                    match verity.core.timeutil.parse_num(rest_trim) {
+                        .Some(seed) => { markers.pfp = Option.Some(seed.to_u64()) }
+                        .None => { markers.pfp = Option.Some(0) }
+                    }
+                }
+                "bot_new" => {
+                    let parts = rest_trim.split("|")
+                    if parts.len() >= 3 {
+                        let n = owned(parts.get_view(0) ?? "")
+                        let t = owned(parts.get_view(1) ?? "")
+                        let ins = owned(parts.get_view(2) ?? "")
+                        let prov: Option<str> = if parts.len() >= 4 {
+                            let p = parts.get_view(3) ?? ""
+                            if p.trim().len() > 0 { Option.Some(owned(p.trim())) } else { Option.None }
+                        } else { Option.None }
+                        markers.bot_new.push((owned(n.trim()), owned(t.trim()), owned(ins.trim()), prov))
+                    }
+                }
+                _ => {}
+            }
+            continue
+        }
+        kept.push(owned(line))
+    }
+    (std.text.join(kept, "\n").trim().clone(), markers)
+}
+
+// --- Sending ------------------------------------------------------------
+
+pub fn send_reply(api: verity.core.botapi.BotApi, chat_id: i64, reply: str, reply_to: Option<i64>) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    // Telegram's rich-message API can return ok:true without delivering to the
+    // chat (observed on a live bot), so deliver with sendMessage and legacy
+    // Markdown, falling back to plain text whenever parsing is rejected.
+    let bubbles = verity.core.reply.split_bubbles(reply)
+    log("send_reply chat=$chat_id bubbles=${bubbles.len()} reply_to=${reply_to ?? 0}")
+    let bi: u64 = 0
+    for bubble in bubbles {
+        if bi > 0 { sleep_ms(200) }
+        let thread: Option<i64> = if bi == 0 { reply_to.clone() } else { Option.None }
+        let parts = verity.core.reply.split_markdown_utf16(bubble, verity.core.reply.TEXT_LIMIT)
+        for part in parts {
+            let md = try verity.core.botapi.send_markdown_message(api, chat_id, part, thread)
+            match md {
+                .Ok(m) => log("markdown send ok id=${m.message_id} chat=$chat_id"),
+                .Err(e) => {
+                    log("markdown send failed: ${verity.core.botapi.describe(e)}")
+                    let plain = try verity.core.botapi.send_message(api, chat_id, part, thread)
+                    match plain {
+                        .Ok(m) => log("plain send ok id=${m.message_id} chat=$chat_id"),
+                        .Err(e2) => log("plain send failed: ${verity.core.botapi.describe(e2)}"),
+                    }
+                }
+            }
+        }
+        bi = bi + 1
+    }
+}
+
+fn send_plain(api: verity.core.botapi.BotApi, chat_id: i64, text: str) needs { http.Client } {
+    let _ = try verity.core.botapi.send_message(api, chat_id, text, Option.None)
+}
+
+// --- Voice / message preprocessing --------------------------------------
+
+fn voice_transcript(api: verity.core.botapi.BotApi, msg: verity.core.botapi.Message, cfg: verity.core.config.Config) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let file_id = if msg.voice is .Some(v) { v.file_id } else if msg.audio is .Some(a) { a.file_id } else { return .None }
+    let file = match try verity.core.botapi.get_file(api, file_id) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let file_path = file.file_path ?? return .None
+    let bytes = match try verity.core.botapi.download_file(api, file_path) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let tmp = "/tmp/verity-in-${std.time.wall_ns()}.ogg"
+    match verity.core.timeutil.parse_num("0") {
+        _ => {}
+    }
+    let written = try std.sys.Fs.write(tmp, bytes)
+    if written is .Err(_) { return .None }
+    let vcmd: Option<str> = match cfg.voice_cmd { .Some(v) => Option.Some(owned(v)), .None => Option.None }
+    let vmodel: Option<str> = match cfg.voice_model { .Some(v) => Option.Some(owned(v)), .None => Option.None }
+    let vcfg = verity.core.voice.VoiceConfig { cmd: vcmd, model: vmodel }
+    let text = verity.core.voice.transcribe(tmp.clone(), vcfg)
+    verity.core.exec.remove_file(tmp)
+    return text
+}
+
+fn owner_msg_ok(msg: verity.core.botapi.Message, owner: Option<i64>) -> bool {
+    if owner is .None { return false }
+    let o = owner ?? 0
+    if msg.chat.id <= 0 { return false }
+    match msg.from {
+        .Some(u) => u.id == o && !u.is_bot,
+        .None => false,
+    }
+}
+
+// --- Destructive commands ----------------------------------------------
+
+fn ask_quiz(api: verity.core.botapi.BotApi, chat_id: i64, cmd: str) needs { http.Client, std.sys.Clock } {
+    let ask = if cmd == "clear" { "Wipe my memory? Can't undo this." }
+        else if cmd == "clearchat" { "Delete every message in this chat AND wipe my memory? Can't undo." }
+        else if cmd == "reset" { "Nuke EVERYTHING — every teammate bot but me, all memory? Can't undo." }
+        else { return }
+    let seed = std.time.wall_ns().to_u64() ^ 0xa5a5a5a5
+    let rng = std.rand.seeded(seed)
+    let a = 2 + (rng.next() % 8)
+    let b = 2 + (rng.next() % 8)
+    let ans = a + b
+    let row = Vec.new<(str, str)>()
+    row.push(("$ans".clone(), "v:${cmd}:ok".clone()))
+    let decoy = ans + 1
+    while row.len() < 4 {
+        row.push(("$decoy".clone(), "v:${cmd}:no".clone()))
+        decoy = decoy + 1
+    }
+    let rows = Vec.new<Vec<(str, str)>>()
+    rows.push(row)
+    let cancel = Vec.new<(str, str)>()
+    cancel.push(("Cancel".clone(), "v:cancel".clone()))
+    rows.push(cancel)
+    let prompt = "$ask\n\nTo confirm, tap the answer to $a + $b:"
+    let _ = try verity.core.botapi.send_buttons(api, chat_id, prompt, rows)
+}
+
+fn wipe_bot_memory(bot_name: str) needs { sql.Db } {
+    let _ = try { verity.core.store.clear_memory(bot_name)?; () } catch { _ => () }
+    let _ = try { verity.core.store.kv_del("greeted:$bot_name")?; () } catch { _ => () }
+    let pref = "pending:${bot_name}:"
+    let _ = try { verity.core.store.kv_del_prefix(pref)?; () } catch { _ => () }
+}
+
+fn execute_command(cfg: verity.core.config.Config, api: verity.core.botapi.BotApi, bot: verity.core.store.Bot, chat_id: i64, cmd: str, confirm_mid: i64) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    log("confirmed command: $cmd")
+    if cmd == "clear" {
+        wipe_bot_memory(bot.name)
+        let _ = try verity.core.botapi.delete_message(api, chat_id, confirm_mid)
+        send_plain(api, chat_id, "memory wiped")
+    } else if cmd == "clearchat" {
+        wipe_bot_memory(bot.name)
+        let _ = try verity.core.botapi.delete_message(api, chat_id, confirm_mid)
+        send_plain(api, chat_id, "memory wiped (bot APIs cannot delete user chat history)")
+    } else if cmd == "reset" {
+        let bots_res = try verity.core.store.list_bots()
+        if bots_res is .Ok(bots) {
+            for other in bots {
+                if other.name != bot.name {
+                    let _ = try { verity.core.store.remove_bot(other.name)?; () } catch { _ => () }
+                }
+            }
+        }
+        let _ = try { verity.core.store.wipe_transient()?; () } catch { _ => () }
+        let _ = try verity.core.botapi.delete_message(api, chat_id, confirm_mid)
+        let up = verity.core.backup.upload_to_owner(cfg)
+        let note = if up.ok { "🧹 clean slate — fresh backup uploaded" } else { "🧹 clean slate — backup failed: ${up.note}" }
+        send_plain(api, chat_id, note)
+    }
+}
+
+// --- Turn execution -----------------------------------------------------
+
+fn word_tokens(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for c in std.text.lower(text.trim()).chars() {
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if alnum {
+            cur.push_byte(c.to_u8())
+        } else if cur.len() > 0 {
+            out.push(owned(cur.to_str() ?? ""))
+            cur.clear()
+        }
+    }
+    if cur.len() > 0 {
+        out.push(owned(cur.to_str() ?? ""))
+    }
+    out
+}
+
+fn stem_hit(words: Vec<str>, stem: str) -> bool {
+    for w in words {
+        if stem.len() <= 2 {
+            if w == stem { return true }
+        } else if w.starts_with(stem) {
+            return true
+        }
+    }
+    false
+}
+
+fn word_hit(words: Vec<str>, word: str) -> bool {
+    for w in words {
+        if w == word { return true }
+    }
+    false
+}
+
+fn phrase_hit(words: Vec<str>, phrase: str) -> bool {
+    let parts = phrase.split_whitespace()
+    if parts.len() == 0 { return false }
+    let n = parts.len()
+    let count = words.len()
+    if count < n { return false }
+    let i: u64 = 0
+    while i + n <= count {
+        let matched = true
+        let j: u64 = 0
+        while j < n {
+            if words[i + j] != (parts.get_view(j) ?? "") {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Vocabulary that implies tools, files, git, delegation, external
+/// research, or operational state changes.
+fn has_work_vocabulary(text: str) -> bool {
+    let words = word_tokens(text)
+    let strong = ["build", "fix", "implement", "port", "refactor", "deploy", "debug", "commit", "push", "merge", "review", "compile", "install", "backup", "restart", "shutdown", "spawn", "tell", "send", "snap", "test", "git", "code", "creat", "delete", "search", "research", "find", "open", "run", "update", "upgrade", "edit", "download", "upload", "fetch", "clone", "pull"]
+    for k in strong {
+        if stem_hit(words, k) { return true }
+    }
+    if word_hit(words, "pr") || phrase_hit(words, "do it") { return true }
+    let soft = ["add", "remove", "change", "write", "read", "check", "look", "show", "list", "make"]
+    let has_soft = false
+    for k in soft {
+        if stem_hit(words, k) { has_soft = true }
+    }
+    if !has_soft { return false }
+    let objects = ["file", "files", "code", "codebase", "bug", "bugs", "test", "tests", "repo", "repository", "project", "feature", "function", "class", "module", "script", "parser", "docs", "documentation", "log", "logs", "disk", "server", "system", "crate", "rust", "cargo", "branch", "diff", "compiler", "build", "error", "errors", "verity", "bridge", "commit", "pr", "git", "mcp", "notion", "photo", "image", "video", "document", "documents", "backup", "database", "sqlite", "rs", "toml", "json", "py", "js", "ts", "md", "yaml", "yml"]
+    for k in objects {
+        if word_hit(words, k) { return true }
+    }
+    false
+}
+
+/// Is this prompt clearly chitchat for model-routing purposes? Deliberately
+/// conservative — only short, single-line text with no markers, code, URLs,
+/// paths, or work vocabulary qualifies.
+pub fn quick_prompt(text: str) -> bool {
+    let t = text.trim()
+    if t.len() == 0 || t.len() > 120 { return false }
+    if t.contains("\n") || t.starts_with("/") || t.contains(":::") || t.contains("```") { return false }
+    if t.contains("http") || t.contains("www.") || t.contains("/") { return false }
+    !has_work_vocabulary(t)
+}
+
+/// `VERITY_FAST_MODEL` names the fast-lane model and overrides everything;
+/// `off`/`none`/empty disables the lane.
+fn fast_model(cfg: verity.core.config.Config) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("VERITY_FAST_MODEL") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() == 0 || t == "off" || t == "none" || t == "None" {
+                return Option.None
+            }
+            return Option.Some(owned(t))
+        }
+        .None => {}
+    }
+    Option.Some(owned(cfg.chat_model()))
+}
+
+pub fn turn_model(cfg: verity.core.config.Config, configured: Option<str>, text: str) -> Option<str> needs { std.sys.Env } {
+    if quick_prompt(text) {
+        match fast_model(cfg) {
+            .Some(m) => return Option.Some(m),
+            .None => {}
+        }
+        return configured.clone()
+    }
+    match configured {
+        .Some(m) => Option.Some(owned(m)),
+        .None => Option.Some(owned(cfg.work_model())),
+    }
+}
+
+/// Recent DM history from the user-side MTProto session (when logged in),
+/// as (role, text) pairs for the turn context.
+fn dm_history_pairs(bot: verity.core.store.Bot) -> Vec<(str, str)> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let out = Vec.new<(str, str)>()
+    let path = verity.core.config.session_path()
+    if verity.core.mtproto_client.load_session(path.clone()) is .None { return out }
+    let cfg = verity.core.config.Config.load()
+    let aid = cfg.api_id ?? 0
+    let c = match verity.core.mtproto_client.open(path, aid.to_i32()) {
+        .Some(c) => c,
+        .None => return out,
+    }
+    let peer = token_bot_id(bot.token.clone())
+    let msgs = verity.core.mtproto_client.history(mut c, peer, 0i64, 12)
+    verity.core.mtproto_client.close(move c)
+    for m in msgs {
+        let role = if m.out { "assistant".clone() } else { "user".clone() }
+        let t = owned(m.text.trim())
+        if t.len() > 0 { out.push((role, t)) }
+    }
+    out
+}
+
+fn build_context(bot: verity.core.store.Bot, text: str, cfg: verity.core.config.Config, depth: u8, override_instructions: Option<str>, chat_id: i64) -> verity.core.harness.TurnContext needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net } {
+    let memory = Vec.new<(str, str)>()
+    let memory_res = try verity.core.store.recall(bot.name.clone())
+    if memory_res is .Ok(entries) {
+        for e in move entries { memory.push(e) }
+    }
+    // Active reminders ride along as memory entries.
+    let rems = try verity.core.reminders.list(bot.name.clone())
+    if rems is .Ok(rs) {
+        for r in rs {
+            let label = "reminder #${r.id}"
+            let text_r = verity.core.reminders.format_reminder(r)
+            memory.push((label, text_r))
+        }
+    }
+    let peers = Vec.new<str>()
+    let bots_res = try verity.core.store.list_bots()
+    if bots_res is .Ok(bs) {
+        for b in bs {
+            if b.name != bot.name { peers.push(owned(b.name)) }
+        }
+    }
+    let bot_dir = verity.core.config.bot_dir(bot.name.clone())
+    let hist_dir = verity.core.config.bot_history_dir(bot.name.clone())
+    let _ = try { std.sys.Fs.make_dir_all(bot_dir.clone())?; () } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all(hist_dir.clone())?; () } catch { _ => () }
+    let summary = owned(verity.core.history.read_latest(hist_dir, 3000))
+    let first_contact = if depth == 0 {
+        let g = try verity.core.store.kv_get("greeted:${bot.name}")
+        match g { .Ok(.Some(_)) => false, _ => true }
+    } else { false }
+    let instructions = if override_instructions is .Some(ins) { owned(ins) } else { owned(bot.instructions) }
+    verity.core.harness.TurnContext {
+        bot_name: bot.name.clone(),
+        instructions,
+        memory: memory,
+        history: dm_history_pairs(bot.clone()),
+        peers,
+        first_contact,
+        cwd: bot_dir,
+        model: turn_model(cfg, bot.model, text),
+        mcp_servers: verity.core.mcp.acp_servers_for_session(),
+        history_summary: if summary.trim().len() > 0 { Option.Some(summary) } else { Option.None },
+        repo_dir: verity.core.config.home(),
+        stream_mode: owned(cfg.stream_mode()),
+        chat_id: chat_id,
+        api_token: bot.token.clone(),
+    }
+}
+
+fn store_history(bot: verity.core.store.Bot, text: str, reply: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let hist_dir = verity.core.config.bot_history_dir(bot.name.clone())
+    let _ = try { std.sys.Fs.make_dir_all(hist_dir.clone())?; () } catch { _ => () }
+    let overflow = verity.core.history.append_turn(hist_dir.clone(), now_secs(), "owner", text, bot.name.clone(), reply)
+    if overflow {
+        verity.core.history.compact_latest(hist_dir, 12)
+    }
+}
+
+pub fn run_turn(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, chat_id: i64, text: str, reply_to: Option<i64>, depth: u8) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let never_cancel = std.sync.Shared.new_atomic<bool>(false)
+    let out = run_turn_cancel(mut sessions, cfg, bot, chat_id, text, reply_to, depth, never_cancel)
+    std.sync.Shared.release_atomic(move never_cancel)
+    out
+}
+
+/// Slow-turn progress indicator: after 12s post one ⏳ message, then edit it
+/// every 20s with the elapsed count. Deleted when the reply lands.
+fn progress_loop(move api_cell: std.sync.Shared<std.sync.Mutex<verity.core.botapi.BotApi>>, chat_id: i64, reply_to: Option<i64>, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move slot: std.sync.Shared<std.sync.Mutex<Option<i64>>>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let waited: u64 = 0
+    while waited < 120 && !flag_get(stop) {
+        std.time.sleep(std.time.millis(100))
+        waited = waited + 1
+        if waited % 40 == 0 {
+            std.sync.Shared.with_mutex<verity.core.botapi.BotApi, ()>(api_cell, |mut a: verity.core.botapi.BotApi| {
+                let _ = try verity.core.botapi.send_chat_action(a, chat_id, "typing")
+            })
+        }
+    }
+    if flag_get(stop) {
+        std.sync.Shared.release_mutex(move api_cell)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_mutex(move slot)
+        return
+    }
+    let sent_id: i64 = std.sync.Shared.with_mutex<verity.core.botapi.BotApi, i64>(api_cell, |mut a: verity.core.botapi.BotApi| -> i64 {
+        let r = try verity.core.botapi.send_message(a, chat_id, "⏳ working…", reply_to)
+        match r {
+            .Ok(m) => m.message_id,
+            .Err(_) => 0,
+        }
+    })
+    if sent_id != 0 {
+        std.sync.Shared.with_mutex<Option<i64>, ()>(slot, |mut s: Option<i64>| {
+            s = Option.Some(sent_id)
+        })
+        let start = std.time.wall_ns()
+        let i: u64 = 0
+        while !flag_get(stop) {
+            std.time.sleep(std.time.seconds(1))
+            i = i + 1
+            if flag_get(stop) { break }
+            if i % 20 == 0 {
+                let secs = (std.time.wall_ns() - start) / 1_000_000_000
+                let text = "⏳ working… ${secs}s elapsed"
+                std.sync.Shared.with_mutex<verity.core.botapi.BotApi, ()>(api_cell, |mut a: verity.core.botapi.BotApi| {
+                    let _ = try verity.core.botapi.edit_message(a, chat_id, sent_id, text.clone())
+                })
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move api_cell)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move slot)
+}
+
+/// Run one turn, dropping the reply (and skipping all side effects) when
+/// `cancel` is raised while the agent is generating — the bot lane raises it
+/// when a newer owner message arrives so the burst can be coalesced.
+pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, chat_id: i64, text: str, reply_to: Option<i64>, depth: u8, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    let outcome = TurnOutcome { helpers: false, exit: Option.None }
+    if depth == 0 { let _ = try verity.core.botapi.set_reaction(api, chat_id, reply_to ?? 0, "👀") }
+    let _ = try verity.core.botapi.send_chat_action(api, chat_id, "typing")
+    // Pending record for crash recovery.
+    let pkey = "pending:${bot.name}:${reply_to ?? 0}:$chat_id"
+    let _ = try { verity.core.store.kv_set(pkey.clone(), text.clone())?; () } catch { _ => () }
+    let ctx = build_context(bot, text, cfg, depth, Option.None, chat_id)
+    let provider = verity.core.harness.parse_provider(bot.provider.clone(), cfg.pi_bin)
+    let skey = verity.core.harness.session_key(bot.provider.clone(), bot.name.clone())
+    let run = scope {
+        let pstop = std.sync.Shared.new_atomic<bool>(false)
+        let pslot = std.sync.Shared.new_mutex<Option<i64>>(Option.None)
+        let acell = std.sync.Shared.new_mutex<verity.core.botapi.BotApi>(api.clone())
+        let progress = fork {
+            let a = std.sync.Shared.share(acell)
+            let s = std.sync.Shared.share(pstop)
+            let sl = std.sync.Shared.share(pslot)
+            progress_loop(a, chat_id, reply_to, s, sl)
+        }
+        let r = try verity.core.harness.run(mut sessions, skey, provider, ctx, text.clone(), cancel)
+        flag_set(pstop, true)
+        let _ = std.tasks.Task.join_ok<()>(move progress)
+        let pid = std.sync.Shared.with_mutex<Option<i64>, Option<i64>>(pslot, |mut s: Option<i64>| -> Option<i64> {
+            s.clone()
+        })
+        match pid {
+            .Some(id) => {
+                std.sync.Shared.with_mutex<verity.core.botapi.BotApi, ()>(acell, |mut a: verity.core.botapi.BotApi| {
+                    let _ = try verity.core.botapi.delete_message(a, chat_id, id)
+                })
+            }
+            .None => {}
+        }
+        std.sync.Shared.release_mutex(move acell)
+        std.sync.Shared.release_atomic(move pstop)
+        std.sync.Shared.release_mutex(move pslot)
+        r
+    }
+    let reply_text = match run {
+        .Ok(out) => out.reply,
+        .Err(_) => {
+            let _ = try { verity.core.store.kv_del(pkey.clone())?; () } catch { _ => () }
+            if flag_get(cancel) {
+                if depth == 0 { let _ = try verity.core.botapi.clear_reaction(api, chat_id, reply_to ?? 0) }
+                return TurnOutcome { helpers: false, exit: Option.None, cancelled: true }
+            }
+            if depth == 0 { let _ = try verity.core.botapi.set_reaction(api, chat_id, reply_to ?? 0, "⚠️") }
+            send_plain(api, chat_id, "⚠️ turn failed — check the bridge logs")
+            return outcome
+        }
+    }
+    let (reply, markers) = extract_markers(reply_text)
+    // A newer owner message arrived while we were generating: discard this
+    // unsent reply so the burst can be coalesced into one answer.
+    if flag_get(cancel) {
+        let _ = try { verity.core.store.kv_del(pkey.clone())?; () } catch { _ => () }
+        if depth == 0 { let _ = try verity.core.botapi.clear_reaction(api, chat_id, reply_to ?? 0) }
+        return TurnOutcome { helpers: false, exit: Option.None, cancelled: true }
+    }
+    if ctx.first_contact {
+        let _ = try { verity.core.store.kv_set("greeted:${bot.name}", "1")?; () } catch { _ => () }
+    }
+    // Memory markers
+    for entry in markers.remember {
+        let _ = try { verity.core.store.remember(bot.name.clone(), entry.0, entry.1)?; () } catch { _ => () }
+    }
+    // Reminder markers
+    let notes = Vec.new<str>()
+    for entry in markers.remind {
+        match verity.core.reminders.add(bot.name.clone(), chat_id, entry.0, entry.1, now_secs()) {
+            .Some(r) => notes.push("reminder set — ${verity.core.reminders.format_reminder(r)}"),
+            .None => {}
+        }
+    }
+    for id in markers.remind_cancel {
+        let cancelled = try verity.core.reminders.cancel(bot.name.clone(), id)
+        match cancelled {
+            .Ok(true) => notes.push("reminder #$id cancelled"),
+            _ => notes.push("couldn't find active reminder #$id"),
+        }
+    }
+    // Spawn helpers: up to three, run in parallel on their own ACP sessions.
+    let helper_jobs = Vec.new<HelperJob>()
+    for entry in markers.spawn {
+        if helper_jobs.len() >= 3 { break }
+        let label = owned(entry.0)
+        let task = owned(entry.1)
+        let hctx = verity.core.harness.TurnContext {
+            bot_name: "${bot.name}·${label}",
+            instructions: "You are a short-lived helper. Do the task, report findings tersely.".clone(),
+            memory: Vec.new<(str, str)>(),
+            history: Vec.new<(str, str)>(),
+            peers: Vec.new<str>(),
+            first_contact: false,
+            cwd: verity.core.config.bot_dir(bot.name.clone()),
+            model: Option.Some(cfg.work_model()),
+            mcp_servers: verity.core.mcp.acp_servers_for_session(),
+            history_summary: Option.None,
+            repo_dir: verity.core.config.home(),
+        }
+        helper_jobs.push(HelperJob {
+            label: label,
+            task: task,
+            ctx: hctx,
+            provider: verity.core.harness.parse_provider(bot.provider.clone(), cfg.pi_bin),
+            key: verity.core.harness.session_key(bot.provider.clone(), "helper"),
+        })
+    }
+    let helper_count: u64 = helper_jobs.len()
+    if helper_count > 0 {
+        let hresults = std.sync.Shared.new_mutex<Vec<(str, str)>>(Vec.new<(str, str)>())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let hi: u64 = 0
+            while hi < helper_jobs.len() {
+                let idx = hi
+                tasks.push_linear(fork {
+                    let job = helper_jobs[idx]
+                    let label = job.label.clone()
+                    let hpool = verity.core.acp.new_sessions()
+                    let hcancel = std.sync.Shared.new_atomic<bool>(false)
+                    let run: Result<verity.core.harness.TurnOutput, verity.core.harness.TurnError> = try {
+                        .Ok(verity.core.harness.run(mut hpool, job.key.clone(), job.provider.clone(), job.ctx.clone(), job.task.clone(), hcancel)?)
+                    } catch { e => .Err(e) }
+                    verity.core.acp.drop_all(move hpool)
+                    std.sync.Shared.release_atomic(move hcancel)
+                    let text = match run {
+                        .Ok(out) => out.reply.trim().clone(),
+                        .Err(_) => "[helper failed]".clone(),
+                    }
+                    let rr = std.sync.Shared.share(hresults)
+                    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(rr, |mut v: Vec<(str, str)>| {
+                        v.push((label.clone(), text.clone()))
+                    })
+                    std.sync.Shared.release_mutex(move rr)
+                })
+                hi = hi + 1
+            }
+            Vec.drain_with(move tasks) { move t => {
+                let _ = std.tasks.Task.join_ok<()>(move t)
+            } }
+        }
+        for job in helper_jobs {
+            let label = job.label.clone()
+            let found: Option<str> = std.sync.Shared.with_mutex<Vec<(str, str)>, Option<str>>(hresults, |mut v: Vec<(str, str)>| -> Option<str> {
+                for pair in v {
+                    if pair.0 == label { return Option.Some(pair.1.clone()) }
+                }
+                Option.None
+            })
+            match found {
+                .Some(out) => reply.push("\n\n<details><summary>helper · $label</summary>\n\n$out\n\n</details>"),
+                .None => {}
+            }
+        }
+        std.sync.Shared.release_mutex(move hresults)
+    }
+    // Reply content
+    let final_reply = reply
+    if final_reply.trim().len() == 0 && !markers.silent {
+        if notes.len() == 0 { final_reply = "Done.".clone() }
+        else { final_reply = std.text.join(notes, "\n") }
+    }
+    if !(markers.silent && final_reply.trim().len() == 0) {
+        send_reply(api, chat_id, final_reply.clone(), reply_to)
+    }
+    // History
+    if final_reply.trim().len() > 0 {
+        store_history(bot, text.clone(), final_reply.clone())
+    }
+    // MCP connect links
+    for preset in markers.mcp_link {
+        let base: Option<str> = if cfg.public_url is .Some(u) { Option.Some(owned(u)) }
+            else if cfg.api_bind is .Some(b) { Option.Some("http://${b}") }
+            else if cfg.web_bind is .Some(w) { Option.Some("http://${w}") }
+            else { Option.None }
+        let note = match base {
+            .Some(url) => verity.core.mcp.connect_url(url, preset),
+            .None => "connect links need public_url or api_bind in settings".clone(),
+        }
+        send_reply(api, chat_id, note, reply_to)
+    }
+    if markers.backup {
+        let up = verity.core.backup.upload_to_owner(cfg)
+        let note = if up.ok { "🗄 backed up ${up.note}" } else { "⚠️ backup failed: ${up.note}" }
+        send_plain(api, chat_id, note)
+    }
+    for cmd in markers.cmds {
+        ask_quiz(api, chat_id, cmd)
+    }
+    if markers.pfp is .Some(seed) {
+        let actual_seed = if seed == 0 { now_secs().to_u64() * 1_000_000_007 } else { seed }
+        let png = verity.core.pfp.render(actual_seed, 256)
+        let ok = try { verity.core.botapi.set_profile_photo(api, png)?; true } catch { _ => false }
+        if ok {
+            send_plain(api, chat_id, "🎨 new face — seed $actual_seed")
+        } else {
+            send_plain(api, chat_id, "⚠️ pfp upload failed")
+        }
+    }
+    // Route work to teammates.
+    if depth < 2 {
+        for entry in markers.tell {
+            let name = entry.0
+            let msg = entry.1
+            match try verity.core.store.get_bot(name.clone()) {
+                .Ok(.Some(target)) => {
+                    if target.name != bot.name {
+                        let prompt = "Message from teammate ${bot.name}: ${msg}"
+                        let _ = verity.core.bridge.run_turn(mut sessions, cfg, target.clone(), chat_id, prompt, Option.None, depth + 1)
+                        send_plain(api, chat_id, "📨 handed off to *${target.name}* — they'll DM you back")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Register new teammates.
+    for entry in markers.bot_new {
+        let name = owned(entry.0)
+        let token = owned(entry.1)
+        let ins = owned(entry.2)
+        let prov: Option<str> = match entry.3 { .Some(p) => Option.Some(owned(p)), .None => Option.None }
+        let api2 = verity.core.botapi.api_for(token.clone())
+        match try verity.core.botapi.get_me(api2) {
+            .Ok(me) => {
+                let username = me.username ?? "?"
+                let new_bot = verity.core.store.Bot {
+                    name: name.clone(),
+                    token: token.clone(),
+                    username: Option.Some(username.clone()),
+                    instructions: ins,
+                    provider: prov ?? owned(bot.provider),
+                    model: Option.None,
+                    greeting: Option.None,
+                }
+                let added = try verity.core.store.add_bot(new_bot)
+                if added is .Ok(_) {
+                    send_plain(api, chat_id, "🤖 *${name}* registered (@${username}) — /start its DM to chat")
+                }
+            }
+            .Err(_) => send_plain(api, chat_id, "⚠️ couldn't register *${name}*"),
+        }
+    }
+    let _ = try { verity.core.store.kv_del(pkey)?; () } catch { _ => () }
+    // Clear the pending key for the given message too if different.
+    TurnOutcome { helpers: helper_count > 0, exit: markers.exit }
+}
+
+// --- Updates ------------------------------------------------------------
+
+/// Handle one incoming Telegram update without running an agent turn.
+/// Commands, callbacks and destructive quizzes are executed inline; ordinary
+/// owner messages come back as a `PendingMsg` for the bot's turn lane.
+pub fn intake_update(cfg: verity.core.config.Config, bot: verity.core.store.Bot, move update: verity.core.botapi.Update, owner: Option<i64>) -> Option<verity.core.turn_coord.PendingMsg> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    if update.callback_query is .Some(cb) {
+        let data = cb.data ?? ""
+        if cb.message is .Some(m) {
+            if m.chat.id > 0 && owner == Option.Some(m.chat.id) {
+                if data == "v:cancel" {
+                    let _ = try verity.core.botapi.answer_callback_query(api, cb.id, Option.Some("cancelled"))
+                    let _ = try verity.core.botapi.delete_message(api, m.chat.id, m.message_id)
+                } else if data.starts_with("v:") {
+                    let parts = data.split(":")
+                    if parts.len() >= 3 {
+                        let verdict = parts.get_view(parts.len() - 1) ?? ""
+                        let cmd = parts.get_view(parts.len() - 2) ?? ""
+                        if verdict == "ok" {
+                            let _ = try verity.core.botapi.answer_callback_query(api, cb.id, Option.None)
+                            execute_command(cfg, api, bot, m.chat.id, owned(cmd), m.message_id)
+                        } else if verdict == "no" {
+                            let _ = try verity.core.botapi.answer_callback_query(api, cb.id, Option.Some("nope — try again"))
+                        }
+                    }
+                }
+            }
+        }
+        return Option.None
+    }
+    if update.stopped_message_generation is .Some(_) { return Option.None }
+    let msg = match update.message {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    if !owner_msg_ok(msg, owner) { return Option.None }
+    let chat_id = msg.chat.id
+    let mid = msg.message_id
+    let text: str = owned("")
+    let had_voice = false
+    if msg.voice is .Some(_) || msg.audio is .Some(_) {
+        had_voice = true
+        match voice_transcript(api, msg.clone(), cfg) {
+            .Some(t) => {
+                text = "🎤 voice note transcribed:\n\n${t}"
+            }
+            .None => {
+                text = "[voice note — transcription unavailable]".clone()
+            }
+        }
+    } else if msg.text is .Some(t) {
+        text = t
+    } else if msg.caption is .Some(c) {
+        text = c
+    }
+    if msg.quote is .Some(q) {
+        text = "> ${q.text}\n\n${text}"
+    }
+    if msg.document is .Some(d) {
+        let name = d.file_name ?? "file"
+        text = "[attached file: ${name}]\n\n${text}"
+    }
+    if msg.photo is .Some(_) {
+        text = "[attached photo]\n\n${text}"
+    }
+    if text.trim().len() == 0 { return Option.None }
+    // Hidden dev commands
+    let trimmed = text.trim()
+    if trimmed == "/settings" {
+        let lines = cfg.render_settings()
+        let out = "settings — change with /set <key> <value>, clear with /set <key>\n\n"
+        for line in lines { out.push(line); out.push("\n") }
+        send_reply(api, chat_id, out, Option.Some(mid))
+        return Option.None
+    }
+    if trimmed.starts_with("/set ") {
+        let rest = trimmed[5..].trim()
+        let sp = try { rest.find(" ")? } catch { _ => rest.len() }
+        let key = owned(rest[0..sp].trim())
+        let value: Option<str> = if sp < rest.len() { Option.Some(owned(rest[sp + 1..rest.len()].trim())) } else { Option.None }
+        match cfg.with_set(key.clone(), value.clone()) {
+            .Some(next) => {
+                if next.save() {
+                    let note = match value { .Some(v) => "$key = $v", .None => "$key cleared — back to default" }
+                    send_reply(api, chat_id, owned(note), Option.Some(mid))
+                } else {
+                    send_reply(api, chat_id, "save failed", Option.Some(mid))
+                }
+            }
+            .None => send_reply(api, chat_id, "unknown setting '$key'", Option.Some(mid)),
+        }
+        return Option.None
+    }
+    if trimmed == "/clear" {
+        execute_command(cfg, api, bot.clone(), chat_id, "clear", mid)
+        return Option.None
+    }
+    if trimmed == "/reset" {
+        execute_command(cfg, api, bot.clone(), chat_id, "reset", mid)
+        return Option.None
+    }
+    if trimmed == "/backup" {
+        let up = verity.core.backup.upload_to_owner(cfg)
+        let note = if up.ok { "🗄 backed up ${up.note}" } else { "⚠️ backup failed: ${up.note}" }
+        send_plain(api, chat_id, note)
+        return Option.None
+    }
+    let _ = had_voice
+    Option.Some(verity.core.turn_coord.PendingMsg { message_id: mid, chat_id: chat_id, text: text })
+}
+
+/// Synchronous one-update entry point: intake plus an immediate turn. Used by
+/// anything that wants a single update handled in order (tests, one-shots).
+pub fn handle_update(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, move update: verity.core.botapi.Update, owner: Option<i64>) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    match intake_update(cfg, bot.clone(), move update, owner) {
+        .Some(pm) => run_turn(mut sessions, cfg, bot, pm.chat_id, pm.text, Option.Some(pm.message_id), 0),
+        .None => TurnOutcome { helpers: false, exit: Option.None },
+    }
+}
+
+// --- Reminder firing ----------------------------------------------------
+
+fn fire_due_reminders(cfg: verity.core.config.Config) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let due = verity.core.reminders.take_due(now_secs())
+    for r in due {
+        match try verity.core.store.get_bot(r.bot.clone()) {
+            .Ok(.Some(bot)) => {
+                let api = verity.core.botapi.api_for(bot.token.clone())
+                let text = "⏰ reminder: ${r.text}"
+                let _ = try verity.core.botapi.send_message(api, r.chat_id, text, Option.None)
+            }
+            _ => {}
+        }
+    }
+    let _ = cfg
+}
+
+// --- Crash recovery -----------------------------------------------------
+
+pub fn recover_pending(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, owner: Option<i64>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let prefix = "pending:${bot.name}:"
+    let rows = match try verity.core.store.kv_prefix(prefix.clone()) {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    for row in rows {
+        let key = row.0
+        let text = row.1
+        let _ = try { verity.core.store.kv_del(key.clone())?; () } catch { _ => () }
+        // key: pending:<bot>:<msg_id>:<chat_id>
+        let parts = key.split(":")
+        if parts.len() >= 4 {
+            let chat_id = verity.core.timeutil.parse_num(parts.get_view(3) ?? "") ?? owner ?? 0
+            if chat_id > 0 {
+                let _ = run_turn(mut sessions, cfg, bot.clone(), chat_id, text, Option.None, 0)
+            }
+        }
+    }
+}
+
+// --- Main loop ----------------------------------------------------------
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+fn flag_get(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag, |a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+fn flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag, |a: std.sync.Atomic<bool>| {
+        a.store(value, std.sync.Ordering.Release)
+    })
+}
+
+/// Apply a turn's exit marker (restart/shutdown) to the liveness store.
+fn note_exit(outcome: TurnOutcome) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match outcome.exit {
+        .Some(exit) => {
+            if exit == "shutdown" {
+                verity.core.liveness.set_asleep("shutdown")
+                log("shutdown marker — exiting bridge")
+            } else if exit == "restart" {
+                verity.core.liveness.request_restart()
+                log("restart marker — exiting bridge")
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Check whether a bot is still registered (a removed bot's lane exits).
+fn bot_present(name: str) -> bool needs { sql.Db } {
+    match try verity.core.store.get_bot(name) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Poll one bot's Telegram updates forever, feeding owner messages into the
+/// bot's turn coordinator. Commands and callbacks are executed inline.
+fn poll_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord.CoordState>>, bot: verity.core.store.Bot, owner: Option<i64>, move cancel: std.sync.Shared<std.sync.Atomic<bool>>, move stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    let offset: i64 = 0
+    let identified = false
+    while !flag_get(stop) {
+        if !bot_present(bot.name.clone()) { break }
+        let cfg = verity.core.config.Config.load()
+        if !identified {
+            match try verity.core.botapi.get_me(api) {
+                .Ok(me) => {
+                    let _ = try verity.core.botapi.delete_my_commands(api)
+                    let _ = try { verity.core.store.set_bot_username(bot.name.clone(), me.username)?; () } catch { _ => () }
+                    identified = true
+                }
+                .Err(_) => {
+                    sleep_ms(2000)
+                    continue
+                }
+            }
+        }
+        let updates = match try verity.core.botapi.get_updates(api, offset, 0) {
+            .Ok(u) => u,
+            .Err(e) => {
+                match e {
+                    .Api { code, description } => {
+                        let _ = description
+                        if code == 409 {
+                            log("getUpdates conflict — another poller owns this token; backing off")
+                            sleep_ms(30000)
+                        } else {
+                            sleep_ms(3000)
+                        }
+                    }
+                    _ => sleep_ms(1000),
+                }
+                continue
+            }
+        }
+        let any = updates.len() > 0
+        for update in move updates {
+            offset = update.update_id + 1
+            let pending = intake_update(cfg, bot.clone(), move update, owner)
+            if pending is .Some(pm) {
+                let now = now_ms()
+                let interrupted = std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, bool>(coord, |mut st: verity.core.turn_coord.CoordState| -> bool {
+                    verity.core.turn_coord.push(mut st, move pm, now)
+                })
+                if interrupted {
+                    flag_set(cancel, true)
+                }
+            }
+        }
+        if !any { sleep_ms(300) }
+    }
+    std.sync.Shared.release_mutex(move coord)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+/// Owns one bot's persistent ACP session pool and runs the coalesced lane.
+fn worker_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord.CoordState>>, bot: verity.core.store.Bot, owner: Option<i64>, move cancel: std.sync.Shared<std.sync.Atomic<bool>>, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move typing: std.sync.Shared<std.sync.Mutex<Vec<verity.core.typing.Entry>>>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let sessions = verity.core.acp.new_sessions()
+    while !flag_get(stop) {
+        if !bot_present(bot.name.clone()) { break }
+        let now = now_ms()
+        let peer_id = verity.core.bridge.token_bot_id(bot.token.clone())
+        let owner_typing = std.sync.Shared.with_mutex<Vec<verity.core.typing.Entry>, bool>(typing, |mut v: Vec<verity.core.typing.Entry>| -> bool {
+            verity.core.typing.is_typing(v, peer_id)
+        })
+        let ready = std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, bool>(coord, |mut st: verity.core.turn_coord.CoordState| -> bool {
+            verity.core.turn_coord.ready(st, now, owner_typing)
+        })
+        if !ready {
+            sleep_ms(50)
+            continue
+        }
+        let taken = std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, (Vec<verity.core.turn_coord.PendingMsg>, i64, i64, str)>(coord, |mut st: verity.core.turn_coord.CoordState| -> (Vec<verity.core.turn_coord.PendingMsg>, i64, i64, str) {
+            let batch = verity.core.turn_coord.take_batch(mut st)
+            let combined = verity.core.turn_coord.combine(batch)
+            // Clear the cancel flag atomically with taking the batch so an
+            // interrupt landing after this point is never lost.
+            flag_set(cancel, false)
+            (batch, combined.0, combined.1, combined.2)
+        })
+        let batch = taken.0
+        let mid = taken.1
+        let chat_id = taken.2
+        let text = taken.3
+        let cfg = verity.core.config.Config.load()
+        let outcome = run_turn_cancel(mut sessions, cfg, bot.clone(), chat_id, text, Option.Some(mid), 0, cancel)
+        let cancelled = outcome.cancelled
+        let exit = outcome.exit.clone()
+        std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, ()>(coord, |mut st: verity.core.turn_coord.CoordState| {
+            verity.core.turn_coord.finish(mut st, move batch, cancelled)
+        })
+        if !cancelled && exit is .Some(_) {
+            note_exit(outcome)
+            flag_set(stop, true)
+        }
+    }
+    verity.core.acp.drop_all(move sessions)
+    std.sync.Shared.release_mutex(move coord)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move typing)
+}
+
+/// One bot lane: a poller and a worker sharing a coalescing coordinator.
+fn bot_lane(index: u64, move roster: std.sync.Shared<std.sync.Mutex<Vec<verity.core.store.Bot>>>, owner: Option<i64>, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move typing: std.sync.Shared<std.sync.Mutex<Vec<verity.core.typing.Entry>>>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let bot = std.sync.Shared.with_mutex<Vec<verity.core.store.Bot>, verity.core.store.Bot>(roster, |mut v: Vec<verity.core.store.Bot>| -> verity.core.store.Bot {
+        v[index].clone()
+    })
+    scope {
+        let coord = std.sync.Shared.new_mutex<verity.core.turn_coord.CoordState>(verity.core.turn_coord.CoordState {})
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let poller = fork {
+            let c = std.sync.Shared.share(coord)
+            let k = std.sync.Shared.share(cancel)
+            let s = std.sync.Shared.share(stop)
+            poll_loop(c, bot.clone(), owner, k, s)
+        }
+        let worker = fork {
+            let c = std.sync.Shared.share(coord)
+            let k = std.sync.Shared.share(cancel)
+            let s = std.sync.Shared.share(stop)
+            let ty = std.sync.Shared.share(typing)
+            worker_loop(c, bot.clone(), owner, k, s, ty)
+        }
+        let _ = std.tasks.Task.join_ok<()>(move poller)
+        let _ = std.tasks.Task.join_ok<()>(move worker)
+        std.sync.Shared.release_mutex(move coord)
+        std.sync.Shared.release_atomic(move cancel)
+    }
+    std.sync.Shared.release_mutex(move roster)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move typing)
+}
+
+fn token_bot_id(token: str) -> i64 {
+    let out: i64 = 0
+    let i: u64 = 0
+    while i < token.len() {
+        let c = token.byte(i)
+        if c == 58 { break }
+        if c >= 48 && c <= 57 { out = out * 10 + (c - 48).to_i64() }
+        i = i + 1
+    }
+    out
+}
+
+/// Polls the MTProto update stream for owner typing events (when a user-side
+/// session exists) and feeds the shared typing tracker.
+fn typing_poll(move typing: std.sync.Shared<std.sync.Mutex<Vec<verity.core.typing.Entry>>>, move stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client, sql.Db, std.sys.Stdio } {
+    while !flag_get(stop) {
+        let path = verity.core.config.session_path()
+        if verity.core.mtproto_client.load_session(path.clone()) is .None {
+            sleep_ms(3000)
+            continue
+        }
+        let aid = verity.core.config.Config.load().api_id ?? 0
+        let c = match verity.core.mtproto_client.open(path.clone(), aid.to_i32()) {
+            .Some(c) => c,
+            .None => {
+                sleep_ms(3000)
+                continue
+            }
+        }
+        let state_body = verity.core.mtproto_client.rpc(mut c, verity.core.mtproto_updates.build_get_state())
+        match state_body {
+            .Some(body) => {
+                let st = verity.core.mtproto_updates.parse_state(body)
+                let alive = true
+                while alive && !flag_get(stop) {
+                    sleep_ms(2000)
+                    let diff = verity.core.mtproto_client.rpc(mut c, verity.core.mtproto_updates.build_get_difference(st.pts, st.date, st.qts))
+                    match diff {
+                        .Some(db) => {
+                            let events = verity.core.mtproto_updates.extract_typing(db.clone())
+                            if events.len() > 0 {
+                                std.sync.Shared.with_mutex<Vec<verity.core.typing.Entry>, ()>(typing, |mut v: Vec<verity.core.typing.Entry>| {
+                                    for ev in events {
+                                        verity.core.typing.record(mut v, ev.user_id, ev.active, 15000)
+                                    }
+                                })
+                            }
+                            let ns = verity.core.mtproto_updates.parse_state(db)
+                            if ns.ok { st = ns } else { alive = false }
+                        }
+                        .None => { alive = false }
+                    }
+                }
+            }
+            .None => {}
+        }
+        verity.core.mtproto_client.close(move c)
+        sleep_ms(2000)
+    }
+    std.sync.Shared.release_mutex(move typing)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let _ = try { verity.core.store.kv_set("boot", "1")?; () } catch { _ => () }
+    let _ = try verity.core.store.init()
+    let _ = try { verity.core.store.kv_del_prefix("pending:".clone())?; () } catch { _ => () }
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id
+    log("verity bridge starting")
+    scope {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let roster = std.sync.Shared.new_mutex<Vec<verity.core.store.Bot>>(Vec.new<verity.core.store.Bot>())
+        let typing = std.sync.Shared.new_mutex<Vec<verity.core.typing.Entry>>(Vec.new<verity.core.typing.Entry>())
+        let typist = fork {
+            let ty = std.sync.Shared.share(typing)
+            let s = std.sync.Shared.share(stop)
+            typing_poll(ty, s)
+        }
+        let seen = Set.new<str>()
+        // Startup recovery pass per known bot.
+        let bots_start = match try verity.core.store.list_bots() { .Ok(b) => b, .Err(_) => Vec.new<verity.core.store.Bot>() }
+        for bot in bots_start {
+            let sessions = verity.core.acp.new_sessions()
+            recover_pending(mut sessions, cfg.clone(), bot.clone(), owner)
+            verity.core.acp.drop_all(move sessions)
+        }
+        let lanes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        scope {
+            while !flag_get(stop) {
+                let _ = verity.core.liveness.beat_serve()
+                let cfg_now = verity.core.config.Config.load()
+                fire_due_reminders(cfg_now)
+                let bots = match try verity.core.store.list_bots() { .Ok(b) => b, .Err(_) => Vec.new<verity.core.store.Bot>() }
+                // Forget removed bots so re-registering one spawns a fresh lane.
+                let stale = Vec.new<str>()
+                for n in seen.items_view() {
+                    let present = false
+                    for b in bots {
+                        if b.name == n { present = true }
+                    }
+                    if !present { stale.push(owned(n)) }
+                }
+                for n in stale {
+                    let _ = seen.remove(n)
+                }
+                for bot in bots {
+                    if !seen.contains(bot.name.clone()) {
+                        seen.insert(bot.name.clone())
+                        let idx = std.sync.Shared.with_mutex<Vec<verity.core.store.Bot>, u64>(roster, |mut v: Vec<verity.core.store.Bot>| -> u64 {
+                            v.push(bot.clone())
+                            v.len() - 1
+                        })
+                        lanes.push_linear(fork {
+                            let r = std.sync.Shared.share(roster)
+                            let s = std.sync.Shared.share(stop)
+                            let ty = std.sync.Shared.share(typing)
+                            bot_lane(idx, r, owner, s, ty)
+                        })
+                    }
+                }
+                sleep_ms(500)
+            }
+            Vec.drain_with(move lanes) { move t => {
+                let _ = std.tasks.Task.join_ok<()>(move t)
+            } }
+        }
+        let _ = std.tasks.Task.join_ok<()>(move typist)
+        std.sync.Shared.release_mutex(move roster)
+        std.sync.Shared.release_mutex(move typing)
+        std.sync.Shared.release_atomic(move stop)
+    }
+}
+
+// --- Web chat (in-browser turns without sending to Telegram) ------------
+
+pub fn web_chat(cfg: verity.core.config.Config, bot_name: str, text: str) -> Option<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.sys.Net } {
+    let bot = match try verity.core.store.get_bot(bot_name) {
+        .Ok(.Some(b)) => b,
+        _ => return Option.None,
+    }
+    let ctx = build_context(bot.clone(), text.clone(), cfg, 0, Option.None, cfg.owner_id ?? 0)
+    let provider = verity.core.harness.parse_provider(bot.provider.clone(), cfg.pi_bin)
+    let skey = verity.core.harness.session_key(bot.provider.clone(), bot.name.clone())
+    let sessions = verity.core.acp.new_sessions()
+    let wcancel = std.sync.Shared.new_atomic<bool>(false)
+    let run: Result<verity.core.harness.TurnOutput, verity.core.harness.TurnError> = try {
+        .Ok(verity.core.harness.run(mut sessions, skey, provider, ctx, text.clone(), wcancel)?)
+    } catch { e => .Err(e) }
+    verity.core.acp.drop_all(move sessions)
+    std.sync.Shared.release_atomic(move wcancel)
+    match run {
+        .Ok(out) => {
+            let (reply, markers) = extract_markers(out.reply)
+            for entry in markers.remember {
+                let _ = try { verity.core.store.remember(bot.name.clone(), entry.0, entry.1)?; () } catch { _ => () }
+            }
+            for entry in markers.remind {
+                let _ = verity.core.reminders.add(bot.name.clone(), cfg.owner_id ?? 0, entry.0, entry.1, now_secs())
+            }
+            if reply.trim().len() > 0 {
+                store_history(bot, text, reply.clone())
+            }
+            Option.Some(reply)
+        }
+        .Err(_) => Option.None,
+    }
+}

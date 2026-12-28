@@ -1,0 +1,76 @@
+namespace verity.core.liveness
+
+pub const STALE_AFTER: i64 = 60
+
+fn state_dir() -> str needs { std.sys.Env } {
+    "${verity.core.config.home()}/.state"
+}
+
+pub fn asleep_path() -> str needs { std.sys.Env } { "${state_dir()}/verity-asleep" }
+pub fn restart_request_path() -> str needs { std.sys.Env } { "${state_dir()}/restart-request" }
+pub fn serve_beat_path() -> str needs { std.sys.Env } { "${state_dir()}/serve.beat" }
+pub fn bot_beat_path(bot: str) -> str needs { std.sys.Env } { "${state_dir()}/bot-${verity.core.config.slug(bot)}.beat" }
+
+fn write_state(path: str, text: str) needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 { let _ = try { std.sys.Fs.make_dir_all(dir)?; () } catch { _ => () } }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(text))?; () } catch { _ => () }
+}
+
+pub fn beat(bot: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    write_state(bot_beat_path(bot), "${verity.core.store.now_secs()}")
+}
+
+pub fn beat_serve() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    write_state(serve_beat_path(), "$pid ${verity.core.store.now_secs()}")
+}
+
+pub fn last_beat(path: str) -> Option<i64> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let parts = text.trim().split(" ")
+    let last = parts.get_view(parts.len() - 1) ?? ""
+    verity.core.timeutil.parse_num(last).map { move n => n }
+}
+
+pub fn stale(bot: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match last_beat(bot_beat_path(bot)) {
+        .Some(at) => verity.core.store.now_secs() - at > STALE_AFTER,
+        .None => true,
+    }
+}
+
+pub fn serve_heartbeat_stale() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match last_beat(serve_beat_path()) {
+        .Some(at) => verity.core.store.now_secs() - at > STALE_AFTER,
+        .None => true,
+    }
+}
+
+pub fn is_asleep() -> bool needs { std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.exists(asleep_path()) ?? false
+}
+
+pub fn set_asleep(reason: str) needs { std.sys.Fs, std.sys.Env } {
+    write_state(asleep_path(), reason)
+}
+
+pub fn clear_asleep() needs { std.sys.Fs, std.sys.Env } {
+    let path = asleep_path()
+    if std.sys.Fs.exists(path) ?? false {
+        let _ = try { std.sys.Fs.write(path, [])?; () } catch { _ => () }
+    }
+}
+
+pub fn request_restart() needs { std.sys.Fs, std.sys.Env } {
+    write_state(restart_request_path(), "restart")
+}
+
+pub fn take_restart_request() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = restart_request_path()
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let _ = try { std.sys.Fs.write(path, [])?; () } catch { _ => () }
+    text.trim().len() > 0
+}

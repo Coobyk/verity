@@ -1,0 +1,41 @@
+namespace verity.core.typing
+
+// Owner-typing signal observed through the user-side MTProto session.
+// The per-bot turn coordinator uses it to stretch the quiet window from
+// 5s to 10s while the owner is composing.
+
+pub struct Entry {
+    pub peer: i64 = 0
+    pub active_until_ms: i64 = 0
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+/// Record a typing event for `peer`: active extends the window by `ttl_ms`,
+/// inactive clears it.
+pub fn record(mut entries: Vec<Entry>, peer: i64, active: bool, ttl_ms: i64) needs { std.sys.Clock } {
+    let now = now_ms()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].peer == peer {
+            entries[i].active_until_ms = if active { now + ttl_ms } else { 0 }
+            return
+        }
+        i = i + 1
+    }
+    if active {
+        entries.push(Entry { peer: peer, active_until_ms: now + ttl_ms })
+    }
+}
+
+pub fn is_typing(entries: Vec<Entry>, peer: i64) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    for e in entries {
+        if e.peer == peer {
+            return e.active_until_ms > now
+        }
+    }
+    false
+}

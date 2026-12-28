@@ -1,0 +1,104 @@
+namespace verity.core.turn_coord
+
+/// Quiet window after an interrupted generation when the owner is not typing.
+pub const INTERRUPT_DELAY_MS: i64 = 5000
+/// Maximum quiet window after an interrupted generation while the owner types.
+pub const TYPING_DELAY_MS: i64 = 10000
+
+/// One incoming owner message waiting to be answered.
+pub struct PendingMsg {
+    pub message_id: i64
+    pub chat_id: i64
+    pub text: str
+}
+
+/// Per-bot conversational lane state. Mirrors the Rust
+/// `turn_coord::BotTurnCoordinator` without async notifications: the lane's
+/// worker polls `ready` on a short tick.
+pub struct CoordState {
+    pub pending: Vec<PendingMsg> = Vec.new<PendingMsg>()
+    pub generating: bool = false
+    pub sending: bool = false
+    pub delay_armed: bool = false
+    pub last_msg_ms: i64 = 0
+    pub cancel_requested: bool = false
+}
+
+/// Queue one incoming owner message. Returns true when the message
+/// interrupted (or extended) a generation/delay, so the caller should signal
+/// the active turn to discard its unsent reply.
+pub fn push(mut state: CoordState, move msg: PendingMsg, now_ms: i64) -> bool {
+    state.pending.push(move msg)
+    if state.generating && !state.sending {
+        state.cancel_requested = true
+        state.delay_armed = true
+        state.last_msg_ms = now_ms
+        return true
+    }
+    if state.delay_armed {
+        state.last_msg_ms = now_ms
+        return true
+    }
+    false
+}
+
+/// Can the worker start the next batch now?
+pub fn ready(state: CoordState, now_ms: i64, typing: bool) -> bool {
+    if state.generating || state.pending.len() == 0 {
+        return false
+    }
+    if !state.delay_armed {
+        return true
+    }
+    let since = now_ms - state.last_msg_ms
+    since >= TYPING_DELAY_MS || (!typing && since >= INTERRUPT_DELAY_MS)
+}
+
+/// Mark the reply as crossing the wire: later messages queue for the next
+/// turn instead of cancelling this one.
+pub fn mark_sending(mut state: CoordState) {
+    state.sending = true
+}
+
+/// Drain the pending queue and start a generation lane.
+pub fn take_batch(mut state: CoordState) -> Vec<PendingMsg> {
+    let batch = std.mem.take(mut state.pending)
+    state.generating = true
+    state.sending = false
+    state.delay_armed = false
+    state.cancel_requested = false
+    batch
+}
+
+/// Finish the active generation. An interrupted batch goes back to the front
+/// of the queue in its original chronological order.
+pub fn finish(mut state: CoordState, move batch: Vec<PendingMsg>, cancelled: bool) {
+    if cancelled {
+        let rest = std.mem.take(mut state.pending)
+        let merged = Vec.new<PendingMsg>()
+        for m in move batch { merged.push(m) }
+        for m in move rest { merged.push(m) }
+        state.pending = merged
+    }
+    state.generating = false
+    state.sending = false
+    state.cancel_requested = false
+}
+
+/// Whether a message arrived while the current generation could still be
+/// interrupted. Cleared for the next batch.
+pub fn take_cancel_request(state: CoordState) -> bool {
+    state.cancel_requested
+}
+
+/// Combine coalesced messages into the reply target and prompt: the newest
+/// message's ids, texts joined by newlines in arrival order.
+pub fn combine(msgs: Vec<PendingMsg>) -> (i64, i64, str) {
+    if msgs.len() == 0 { return (0, 0, "") }
+    let last = msgs[msgs.len() - 1]
+    let texts = Vec.new<str>()
+    for m in msgs {
+        texts.push(m.text.clone())
+    }
+    (last.message_id, last.chat_id, std.text.join(texts, "\n"))
+}

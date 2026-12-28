@@ -1,0 +1,601 @@
+namespace verity.core.acp
+
+pub struct LineBuf {
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn new_linebuf() -> LineBuf {
+    LineBuf { data: std.bytes.Bytes.new() }
+}
+
+fn take_line(mut buf: LineBuf) -> Option<str> {
+    let view = buf.data.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 10 {
+            let line = std.bytes.Bytes.new()
+            if i > 0 { line.push_bytes(view[0..i]) }
+            let rest = std.bytes.Bytes.new()
+            if i + 1 < view.len() { rest.push_bytes(view[i + 1..view.len()]) }
+            buf.data = rest
+            return Option.Some(line.to_str() ?? "")
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => Option.None }
+}
+
+/// The stdio pipe state for one ACP agent process.
+pub struct Io {
+    pub child: std.sys.IoChild,
+    pub buf: LineBuf,
+    pub err: std.bytes.Bytes,
+}
+
+fn io_new(move child: std.sys.IoChild) -> Io {
+    Io { child: child, buf: new_linebuf(), err: std.bytes.Bytes.new() }
+}
+
+fn read_some(mut io: Io, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    let chunk = std.bytes.Bytes.new()
+    let n = try { io.child.read_stdout_within(mut chunk, timeout_ms * 1_000_000)? } catch { _ => 0 }
+    if n > 0 { io.buf.data.push_bytes(chunk.view_of()) }
+    let err = std.bytes.Bytes.new()
+    let _ = try { io.child.read_stderr_within(mut err, 0)? } catch { _ => 0 }
+    if err.len() > 0 {
+        io.err.push_bytes(err.view_of())
+        let len = io.err.len()
+        if len > 4096 {
+            let view = io.err.view_of()
+            let tail = std.bytes.Bytes.new()
+            tail.push_bytes(view[len - 4096..len])
+            std.mem.replace(mut io.err, move tail)
+        }
+    }
+    n > 0
+}
+
+pub fn next_line(mut io: Io, timeout_ms: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.time.wall_ns() + timeout_ms.to_i64() * 1_000_000
+    loop {
+        let line = take_line(mut io.buf)
+        if line is .Some(l) { return .Some(l) }
+        if std.time.wall_ns() > deadline { return .None }
+        let got = read_some(mut io, 100)
+        if !got {
+            // Give the agent a moment before polling again.
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+}
+
+fn send(mut io: Io, text: str) -> bool needs { std.sys.Process } {
+    let payload = text.clone()
+    payload.push("\n")
+    try { io.child.write_all(std.bytes.of_str(payload))?; true } catch { _ => false }
+}
+
+fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn parse_id_field(c: std.json.Cursor) -> Option<i64> {
+    match field(c, "id") {
+        .Some(f) => match try { f.as_i64()? } {
+            .Ok(v) => Option.Some(v),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn send_error(mut io: Io, id: i64, code: i64, message: str) needs { std.sys.Process } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_str(message)}}}"
+    let _ = send(mut io, line)
+}
+
+fn permission_response(mut io: Io, id: i64, c: std.json.Cursor) needs { std.sys.Process } {
+    let params = field(c, "params")
+    let option_id: Option<str> = .None
+    if params is .Some(p) {
+        if field(p, "options") is .Some(opts) {
+            let count: u64 = 0
+            while count < 32 {
+                let res = try opts.index(count)
+                match res {
+                    .Ok(next) => {
+                        if field(next, "kind") is .Some(k) {
+                            let kind = try { k.as_str()? } catch { _ => "" }
+                            if kind.starts_with("allow_") {
+                                if field(next, "optionId") is .Some(oid) {
+                                    option_id = Option.Some(owned(try { oid.as_str()? } catch { _ => "" }))
+                                    break
+                                }
+                            }
+                        }
+                        count = count + 1
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+    match option_id {
+        .Some(oid) => {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_str(oid)}}}}"
+            let _ = send(mut io, line)
+        }
+        .None => {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+            let _ = send(mut io, line)
+        }
+    }
+}
+
+fn handle_agent_line(mut io: Io, line: str) needs { std.sys.Process } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(line))
+    let method = match field(cursor, "method") {
+        .Some(m) => try { m.as_str()? } catch { _ => "" },
+        .None => return,
+    }
+    if method.len() == 0 { return }
+    let id = parse_id_field(cursor)
+    if id is .Some(rid) {
+        if method == "session/request_permission" {
+            permission_response(mut io, rid, cursor)
+        } else {
+            send_error(mut io, rid, -32601, "not supported")
+        }
+    }
+}
+
+pub struct AcpResult {
+    pub reply: str,
+    pub session_id: str,
+    pub reused: bool = false,
+}
+
+/// One live ACP agent process hosting a reusable session.
+pub struct Live {
+    pub key: str,
+    pub io: Io,
+    pub session_id: str,
+    pub model_option: Option<str>,
+    pub thought_option: Option<str>,
+    pub model_value: Option<str>,
+    pub thought_value: Option<str>,
+    pub mcp_fp: str,
+    pub primed: bool,
+}
+
+/// Per-bridge pool of persistent ACP sessions keyed by `(spec, bot)`.
+/// `Vec<Live>` holds linear child handles, so sessions live in a linear vec
+/// rather than a Map.
+pub struct Sessions {
+    pub slots: Vec<Live>,
+}
+
+pub fn new_sessions() -> Sessions {
+    Sessions { slots: Vec.new_linear<Live>() }
+}
+
+pub fn session_count(sessions: Sessions) -> u64 {
+    sessions.slots.len()
+}
+
+pub fn has_session(sessions: Sessions, key: str) -> bool {
+    for l in sessions.slots {
+        if l.key == key { return true }
+    }
+    false
+}
+
+fn slot_index(sessions: Sessions, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < sessions.slots.len() {
+        if sessions.slots[i].key == key { return Option.Some(i) }
+        i = i + 1
+    }
+    Option.None
+}
+
+fn take_slot(mut sessions: Sessions, key: str) -> Option<Live> {
+    match slot_index(sessions, key) {
+        .Some(i) => Vec.try_remove(mut sessions.slots, i),
+        .None => Option.None,
+    }
+}
+
+fn put_slot(mut sessions: Sessions, move live: Live) {
+    sessions.slots.push_linear(move live)
+}
+
+/// Abort one pooled session (used when a bot is removed or its provider
+/// changes).
+fn close_live(move live: Live) needs { std.sys.Process } {
+    live.io.child.abort()
+}
+
+pub fn drop_session(mut sessions: Sessions, key: str) needs { std.sys.Process } {
+    match move take_slot(mut sessions, key) {
+        .Some(l) => close_live(move l),
+        .None => {}
+    }
+}
+
+/// Abort every pooled session. Called when a bridge shuts down.
+pub fn drop_all(move sessions: Sessions) needs { std.sys.Process } {
+    let Sessions { slots } = sessions
+    Vec.drain_with(move slots) { move l => l.io.child.abort() }
+}
+
+// --- Native draft streaming ---------------------------------------------
+
+struct DraftStream {
+    api: verity.core.botapi.BotApi,
+    chat_id: i64,
+    draft_id: i64,
+    mode: str,
+    disabled: bool,
+    sent_any: bool,
+    last_at_ms: i64,
+    last_len: u64,
+}
+
+fn draft_new(api: verity.core.botapi.BotApi, chat_id: i64, mode: str) -> DraftStream needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000
+    DraftStream {
+        api: api.clone(),
+        chat_id: chat_id,
+        draft_id: now_ms,
+        mode: mode.clone(),
+        disabled: mode == "off",
+        sent_any: false,
+        last_at_ms: 0,
+        last_len: 0,
+    }
+}
+
+fn stream_preview(raw: str, max_chars: u64) -> str {
+    let cut: u64 = try { raw.find(":::")? } catch { _ => raw.len() }
+    let head = raw[0..cut].trim()
+    if head.len() <= max_chars {
+        return owned(head)
+    }
+    let boundary = std.text.floor_char_boundary(head, max_chars)
+    owned(head[0..boundary])
+}
+
+fn draft_push(mut s: DraftStream, raw: str) needs { http.Client, std.sys.Clock } {
+    if s.disabled { return }
+    let limit: u64 = if s.mode == "rich_draft" { 16000 } else { 4000 }
+    let preview = stream_preview(raw, limit)
+    if preview.trim().len() == 0 { return }
+    let now = std.time.wall_ns() / 1_000_000
+    let changed = preview.len() != s.last_len
+    let due = !s.sent_any || now - s.last_at_ms >= 400
+    if !(changed && due) { return }
+    let sent_ok = try {
+        if s.mode == "rich_draft" {
+            verity.core.botapi.send_rich_message_draft(s.api, s.chat_id, s.draft_id, preview.clone(), true)?
+        } else {
+            verity.core.botapi.send_message_draft(s.api, s.chat_id, s.draft_id, preview.clone(), true)?
+        }
+        true
+    } catch { _ => false }
+    if sent_ok {
+        s.sent_any = true
+        s.last_at_ms = now
+        s.last_len = preview.len()
+    } else {
+        // Streaming is best effort; disable for the rest of this turn.
+        s.disabled = true
+    }
+}
+
+// --- Session lifecycle ---------------------------------------------------
+
+fn spawn_child(argv: Vec<str>, cwd: str) -> Option<Io> needs { std.sys.Process } {
+    if argv.len() == 0 { return .None }
+    let cmd = std.sys.command(owned(argv.get_view(0) ?? ""))
+    let i: u64 = 1
+    while i < argv.len() {
+        std.sys.arg(mut cmd, owned(argv.get_view(i) ?? ""))
+        i = i + 1
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match spawned {
+        .Ok(c) => Option.Some(io_new(c)),
+        .Err(_) => Option.None,
+    }
+}
+
+fn open_live(key: str, argv: Vec<str>, cwd: str, mcp_servers: Vec<str>, mcp_fp: str) -> Option<Live> needs { std.sys.Process, std.sys.Clock } {
+    let io = match spawn_child(argv, cwd) { .Some(c) => c, .None => return .None }
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}"
+    if !send(mut io, init) { io.child.abort(); return .None }
+    let got_init = false
+    loop (budget: u64 = 0) {
+        let line = next_line(mut io, 1000)
+        if line is .Some(l) {
+            if parse_id_field(std.json.Cursor.new(std.bytes.of_str(l))) is .Some(0) {
+                got_init = true
+                break
+            }
+            handle_agent_line(mut io, l)
+        }
+        if budget > 30 { break }
+        continue(budget + 1)
+    }
+    if !got_init {
+        io.child.abort()
+        return .None
+    }
+    let mcp_json = std.text.join(mcp_servers, ", ")
+    let new_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":${json_str(cwd)},\"mcpServers\":[$mcp_json]}}"
+    if !send(mut io, new_req) { io.child.abort(); return .None }
+    let session_id = ""
+    let model_option: Option<str> = .None
+    let thought_option: Option<str> = .None
+    let have_new = false
+    loop (budget: u64 = 0) {
+        let line = next_line(mut io, 1000)
+        if line is .Some(l) {
+            let c = std.json.Cursor.new(std.bytes.of_str(l))
+            if parse_id_field(c) is .Some(1) {
+                if field(c, "result") is .Some(r) {
+                    if field(r, "sessionId") is .Some(sid) {
+                        session_id = owned(try { sid.as_str()? } catch { _ => "" })
+                    }
+                    if field(r, "configOptions") is .Some(opts) {
+                        let idx: u64 = 0
+                        while idx < 32 {
+                            let res = try opts.index(idx)
+                            match res {
+                                .Ok(opt) => {
+                                    let oid = match field(opt, "id") { .Some(v) => owned(try { v.as_str()? } catch { _ => "" }), .None => owned("") }
+                                    let cat = match field(opt, "category") { .Some(v) => owned(try { v.as_str()? } catch { _ => "" }), .None => owned("") }
+                                    if oid == "model" { model_option = Option.Some(oid.clone()) }
+                                    if cat == "thought_level" || oid == "thought_level" || oid == "reasoning_effort" {
+                                        thought_option = Option.Some(oid.clone())
+                                    }
+                                    idx = idx + 1
+                                }
+                                .Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                have_new = true
+                break
+            }
+            handle_agent_line(mut io, l)
+        }
+        if budget > 30 { break }
+        continue(budget + 1)
+    }
+    if !have_new || session_id.len() == 0 {
+        io.child.abort()
+        return .None
+    }
+    Option.Some(Live {
+        key: owned(key),
+        io: io,
+        session_id: session_id,
+        model_option: model_option,
+        thought_option: thought_option,
+        model_value: Option.None,
+        thought_value: Option.None,
+        mcp_fp: mcp_fp.clone(),
+        primed: false,
+    })
+}
+
+fn set_config_option(mut io: Io, session_id: str, config_id: str, value: str, want_id: i64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$want_id,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${json_str(session_id)},\"configId\":${json_str(config_id)},\"value\":${json_str(value)}}}"
+    if !send(mut io, req) { return false }
+    loop (budget: u64 = 0) {
+        let line = next_line(mut io, 1000)
+        if line is .Some(l) {
+            let c = std.json.Cursor.new(std.bytes.of_str(l))
+            if parse_id_field(c) is .Some(want_id) {
+                return field(c, "error") is .None
+            }
+            handle_agent_line(mut io, l)
+        }
+        if budget > 10 { return false }
+        continue(budget + 1)
+    }
+}
+
+fn ensure_model(mut live: Live, want: str) needs { std.sys.Process, std.sys.Clock } {
+    let (base, level) = model_with_level(want)
+    if live.model_option is .Some(opt_id) {
+        if live.model_value != Option.Some(base.clone()) {
+            if set_config_option(mut live.io, live.session_id.clone(), opt_id, base.clone(), 3) {
+                live.model_value = Option.Some(base)
+            } else {
+                return
+            }
+        }
+    }
+    match level {
+        .Some(lv) => {
+            let tid = live.thought_option ?? "thought_level"
+            if live.thought_value != Option.Some(lv.clone()) {
+                if set_config_option(mut live.io, live.session_id.clone(), tid.clone(), lv.clone(), 4) {
+                    live.thought_value = Option.Some(lv)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub struct PromptSpec {
+    pub key: str
+    pub argv: Vec<str>
+    pub cwd: str
+    pub fresh_text: str
+    pub user_text: str
+    pub mcp_servers: Vec<str>
+    pub model: Option<str> = .None
+    pub idle_ms: u64 = 900000
+    pub stream_mode: str = "off"
+    pub chat_id: i64 = 0
+    pub api_token: str = ""
+}
+
+fn run_prompt(move live: Live, text: str, idle_ms: u64, stream_mode: str, chat_id: i64, api_token: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<(AcpResult, Live)> needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Env } {
+    let api = verity.core.botapi.api_for(api_token)
+    let stream = draft_new(api, chat_id, stream_mode)
+    let prompt_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":${json_str(live.session_id)},\"prompt\":[{\"type\":\"text\",\"text\":${json_str(text)}}]}}"
+    if !send(mut live.io, prompt_req) {
+        live.io.child.abort()
+        return .None
+    }
+    let reply = std.bytes.Bytes.new()
+    loop (silent: u64 = 0) {
+        // An interrupting message poisons the session: kill the agent so
+        // the work stops immediately, mirroring the Rust ACP harness.
+        if verity.core.bridge.flag_get(cancel) {
+            live.io.child.abort()
+            return .None
+        }
+        let line = next_line(mut live.io, 1000)
+        if line is .None {
+            if silent * 1000 > idle_ms {
+                live.io.child.abort()
+                return .None
+            }
+            if try { live.io.child.try_wait()? } catch { _ => Option.None<std.sys.Exit> } is .Some(_) {
+                // The agent exited without answering: poison the session.
+                live.io.child.abort()
+                return .None
+            }
+            continue(silent + 1)
+        }
+        let l = line ?? ""
+        let c = std.json.Cursor.new(std.bytes.of_str(l))
+        if parse_id_field(c) is .Some(2) {
+            if field(c, "error") is .Some(_) {
+                live.io.child.abort()
+                return .None
+            }
+            let reply_text = reply.to_str() ?? ""
+            let result = AcpResult { reply: reply_text, session_id: live.session_id.clone(), reused: live.primed }
+            return Option.Some((result, live))
+        }
+        if field(c, "method") is .Some(m) {
+            let method = try { m.as_str()? } catch { _ => "" }
+            if method == "session/update" && field(c, "params") is .Some(p) {
+                if field(p, "update") is .Some(u) {
+                    let kind = match field(u, "sessionUpdate") { .Some(v) => try { v.as_str()? } catch { _ => "" }, .None => "" }
+                    if kind == "agent_message_chunk" {
+                        if field(u, "content") is .Some(content) {
+                            if field(content, "text") is .Some(t) {
+                                let chunk = try { t.as_str()? } catch { _ => "" }
+                                reply.push_str(chunk)
+                                draft_push(mut stream, reply.to_str() ?? "")
+                            }
+                        }
+                    }
+                }
+            } else if field(c, "id") is .Some(_) {
+                handle_agent_line(mut live.io, l)
+            }
+            continue(0)
+        }
+        continue(silent + 1)
+    }
+}
+
+/// Run a prompt on a pooled session, spawning it on first use. A failed turn
+/// poisons the session (the process is aborted) so the next turn reconnects
+/// with a fresh full context, mirroring the Rust runtime.
+pub fn prompt_session(mut sessions: Sessions, spec: PromptSpec, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<AcpResult> needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Env } {
+    let mcp_fp = std.text.join(spec.mcp_servers, "\n")
+    let existing = take_slot(mut sessions, spec.key.clone())
+    let live: Live = match existing {
+        .Some(l) => {
+            if l.mcp_fp == mcp_fp {
+                l
+            } else {
+                l.io.child.abort()
+                match open_live(spec.key.clone(), spec.argv.clone(), spec.cwd.clone(), spec.mcp_servers.clone(), mcp_fp.clone()) {
+                    .Some(fresh) => fresh,
+                    .None => return .None,
+                }
+            }
+        }
+        .None => match open_live(spec.key.clone(), spec.argv.clone(), spec.cwd.clone(), spec.mcp_servers.clone(), mcp_fp.clone()) {
+            .Some(fresh) => fresh,
+            .None => return .None,
+        },
+    }
+    let reused = live.primed
+    let text = if reused { spec.user_text.clone() } else { spec.fresh_text.clone() }
+    match spec.model.clone() {
+        .Some(want) => ensure_model(mut live, want),
+        .None => {}
+    }
+    let outcome = run_prompt(move live, text, spec.idle_ms, spec.stream_mode, spec.chat_id, spec.api_token, cancel)
+    let .Some(pair) = outcome else { return Option.None }
+    let (result, resumed) = pair
+    resumed.primed = true
+    put_slot(mut sessions, move resumed)
+    Option.Some(result)
+}
+
+/// One-shot helper turn: spawn, prompt, abort. Used for `:::spawn:::` helpers
+/// and anything that should not join the persistent per-bot pool.
+pub fn prompt(argv: Vec<str>, cwd: str, prompt_text: str, mcp_servers: Vec<str>, model: Option<str>, idle_ms: u64) -> Option<AcpResult> needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Env } {
+    let sessions = new_sessions()
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let spec = PromptSpec {
+        key: "oneshot".clone(),
+        argv: argv.clone(),
+        cwd: cwd.clone(),
+        fresh_text: prompt_text.clone(),
+        user_text: prompt_text.clone(),
+        mcp_servers: mcp_servers.clone(),
+        model: model.clone(),
+        idle_ms: idle_ms,
+    }
+    let result = prompt_session(mut sessions, spec, never)
+    std.sync.Shared.release_atomic(move never)
+    drop_all(move sessions)
+    result
+}
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+/// Translate Verity's user-facing model names into the model id and optional
+/// reasoning level an ACP agent exposes through config options.
+pub fn model_with_level(model: str) -> (str, Option<str>) {
+    let t = model.trim()
+    if t == "swe-2-1-low" { return ("swe-2-1-medium".clone(), Option.Some("low".clone())) }
+    if t == "swe-2-1-high" { return ("swe-2-1-medium".clone(), Option.Some("high".clone())) }
+    if t == "swe-2-1-xhigh" { return ("swe-2-1-medium".clone(), Option.Some("xhigh".clone())) }
+    if t == "swe-2-1-max" { return ("swe-2-1-medium".clone(), Option.Some("max".clone())) }
+    if t.starts_with("agentastic:") {
+        let parts = t.split("-")
+        if parts.len() > 1 {
+            let last = parts.get_view(parts.len() - 1) ?? ""
+            if last == "none" || last == "low" || last == "medium" || last == "high" || last == "xhigh" || last == "max" {
+                let base = owned(t[0..t.len() - last.len() - 1])
+                return (base, Option.Some(owned(last)))
+            }
+        }
+        return (owned(t), Option.None)
+    }
+    (owned(t), Option.None)
+}

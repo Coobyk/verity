@@ -1,0 +1,66 @@
+namespace verity.core.turn_coord_tests
+
+fn msg(id: i64, text: str) -> verity.core.turn_coord.PendingMsg {
+    verity.core.turn_coord.PendingMsg { message_id: id, chat_id: 42, text: text.clone() }
+}
+
+test "first message while idle starts immediately" {
+    let st = verity.core.turn_coord.CoordState {}
+    assert !verity.core.turn_coord.push(mut st, msg(1, "first"), 1000)
+    assert verity.core.turn_coord.ready(st, 1000, false)
+    let batch = verity.core.turn_coord.take_batch(mut st)
+    assert batch.len() == 1
+    assert st.generating
+}
+
+test "interrupting message cancels and coalesces after five seconds" {
+    let st = verity.core.turn_coord.CoordState {}
+    let _ = verity.core.turn_coord.push(mut st, msg(1, "first"), 1000)
+    let first = verity.core.turn_coord.take_batch(mut st)
+    assert verity.core.turn_coord.push(mut st, msg(2, "second"), 2000)
+    assert st.cancel_requested
+    verity.core.turn_coord.finish(mut st, move first, true)
+    assert !st.generating
+    assert st.pending.len() == 2
+    assert !verity.core.turn_coord.ready(st, 6999, false)
+    assert verity.core.turn_coord.ready(st, 7000, false)
+    let batch = verity.core.turn_coord.take_batch(mut st)
+    assert batch.len() == 2
+    let combined = verity.core.turn_coord.combine(batch)
+    assert combined.0 == 2
+    assert combined.1 == 42
+    assert combined.2 == "first\nsecond"
+}
+
+test "typing owner extends the quiet window to ten seconds" {
+    let st = verity.core.turn_coord.CoordState {}
+    let _ = verity.core.turn_coord.push(mut st, msg(1, "first"), 1000)
+    let first = verity.core.turn_coord.take_batch(mut st)
+    let _ = verity.core.turn_coord.push(mut st, msg(2, "second"), 2000)
+    verity.core.turn_coord.finish(mut st, move first, true)
+    assert !verity.core.turn_coord.ready(st, 11999, true)
+    assert verity.core.turn_coord.ready(st, 12000, true)
+}
+
+test "finish keeps later messages behind the interrupted batch" {
+    let st = verity.core.turn_coord.CoordState {}
+    let _ = verity.core.turn_coord.push(mut st, msg(1, "one"), 1000)
+    let first = verity.core.turn_coord.take_batch(mut st)
+    let _ = verity.core.turn_coord.push(mut st, msg(2, "two"), 2000)
+    let _ = verity.core.turn_coord.push(mut st, msg(3, "three"), 2100)
+    verity.core.turn_coord.finish(mut st, move first, true)
+    let batch = verity.core.turn_coord.take_batch(mut st)
+    let combined = verity.core.turn_coord.combine(batch)
+    assert combined.0 == 3
+    assert combined.2 == "one\ntwo\nthree"
+}
+
+test "a message arriving after sending starts is not cancelled" {
+    let st = verity.core.turn_coord.CoordState {}
+    let _ = verity.core.turn_coord.push(mut st, msg(1, "first"), 1000)
+    let _ = verity.core.turn_coord.take_batch(mut st)
+    verity.core.turn_coord.mark_sending(mut st)
+    assert !verity.core.turn_coord.push(mut st, msg(2, "second"), 2000)
+    assert !st.cancel_requested
+    assert st.pending.len() == 1
+}

@@ -1,0 +1,105 @@
+namespace verity.core.mtproto_updates
+
+// TL codec for the updates stream, used to observe owner typing events.
+
+pub struct State {
+    pub ok: bool = false
+    pub pts: i32 = 0
+    pub qts: i32 = 0
+    pub date: i32 = 0
+    pub seq: i32 = 0
+    pub unread_count: i32 = 0
+}
+
+pub struct TypingEvent {
+    pub user_id: i64 = 0
+    pub active: bool = false
+}
+
+pub fn build_get_state() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xedd4882a)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+pub fn build_get_difference(pts: i32, date: i32, qts: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x19c2f763)
+    verity.core.mtproto.w_u32(mut b, 0)  // flags: no optional limits
+    verity.core.mtproto.w_i32(mut b, pts)
+    verity.core.mtproto.w_i32(mut b, date)
+    verity.core.mtproto.w_i32(mut b, qts)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+fn find_ctor(bytes: Vec<u8>, ctor: u32, from: u64) -> u64 {
+    let i: u64 = from
+    while i + 4 <= bytes.len() {
+        let v = bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8) | (bytes[i + 2].to_u32() << 16) | (bytes[i + 3].to_u32() << 24)
+        if v == ctor { return i }
+        i = i + 1
+    }
+    0xFFFFFFFFFFFFFFFF
+}
+
+/// Parse updates.state#a56c2a3e anywhere in `bytes` (getState result or the
+/// tail of a difference).
+pub fn parse_state(bytes: Vec<u8>) -> State {
+    let pos = find_ctor(bytes.clone(), 0xa56c2a3e, 0)
+    if pos == 0xFFFFFFFFFFFFFFFF { return State {} }
+    let p = pos + 4
+    let pts = read_i32(bytes.clone(), p)
+    p = p + 4
+    let qts = read_i32(bytes.clone(), p)
+    p = p + 4
+    let date = read_i32(bytes.clone(), p)
+    p = p + 4
+    let seq = read_i32(bytes.clone(), p)
+    p = p + 4
+    let unread = read_i32(bytes.clone(), p)
+    State { ok: true, pts: pts, qts: qts, date: date, seq: seq, unread_count: unread }
+}
+
+fn read_i32(bytes: Vec<u8>, off: u64) -> i32 {
+    if off + 4 > bytes.len() { return 0 }
+    let v = bytes[off].to_u32() | (bytes[off + 1].to_u32() << 8) | (bytes[off + 2].to_u32() << 16) | (bytes[off + 3].to_u32() << 24)
+    v.to_i32()
+}
+
+fn read_i64(bytes: Vec<u8>, off: u64) -> i64 {
+    if off + 8 > bytes.len() { return 0 }
+    let lo = bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8) | (bytes[off + 2].to_u64() << 16) | (bytes[off + 3].to_u64() << 24)
+    let hi = bytes[off + 4].to_u64() | (bytes[off + 5].to_u64() << 8) | (bytes[off + 6].to_u64() << 16) | (bytes[off + 7].to_u64() << 24)
+    (lo | (hi << 32)).to_i64()
+}
+
+/// Extract updateUserTyping events (0x2a17bf5c flags user_id action) from a
+/// difference payload by scanning for the constructor bytes.
+pub fn extract_typing(bytes: Vec<u8>) -> Vec<TypingEvent> {
+    let out = Vec.new<TypingEvent>()
+    let from: u64 = 0
+    let guard: u64 = 0
+    while guard < 64 {
+        guard = guard + 1
+        let pos = find_ctor(bytes.clone(), 0x2a17bf5c, from)
+        if pos == 0xFFFFFFFFFFFFFFFF { break }
+        from = pos + 4
+        if pos + 4 + 4 + 8 + 4 > bytes.len() { continue }
+        let flags = read_i32(bytes.clone(), pos + 4)
+        let user_id = read_i64(bytes.clone(), pos + 8)
+        let ap = pos + 16
+        if (flags & 1) != 0 { ap = ap + 4 }
+        if ap + 4 > bytes.len() { continue }
+        let action = bytes[ap].to_u32() | (bytes[ap + 1].to_u32() << 8) | (bytes[ap + 2].to_u32() << 16) | (bytes[ap + 3].to_u32() << 24)
+        if action == 0x16bf744e {
+            out.push(TypingEvent { user_id: user_id, active: true })
+        } else if action == 0xfd5ec8f5 {
+            out.push(TypingEvent { user_id: user_id, active: false })
+        }
+    }
+    out
+}
+
+pub fn parse_difference(bytes: Vec<u8>) -> State {
+    parse_state(bytes)
+}

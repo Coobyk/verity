@@ -1,0 +1,11 @@
+namespace verity.core.botfather_tests
+
+test "botfather token extraction" {
+    let txt = "Done! Congratulations on your new bot. You will find it at t.me/mynewbot. Use this token to access the HTTP API:\n123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\nKeep your token secure."
+    let t = verity.core.botfather.extract_token(txt)
+    match t {
+        .Some(tok) => assert tok == "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+        .None => assert false,
+    }
+    assert verity.core.botfather.extract_token("no token here").is_none()
+}

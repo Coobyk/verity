@@ -1,0 +1,102 @@
+namespace verity.core.backup
+
+fn stamp() -> str needs { std.sys.Clock, std.sys.Process } {
+    let secs = verity.core.store.now_secs()
+    let c = verity.core.timeutil.local_civil(secs)
+    "${verity.core.timeutil.pad4(c.year.to_i64())}${verity.core.timeutil.pad2(c.month.to_u64())}${verity.core.timeutil.pad2(c.day.to_u64())}-${verity.core.timeutil.pad2(c.hour.to_u64())}${verity.core.timeutil.pad2(c.minute.to_u64())}${verity.core.timeutil.pad2(c.second.to_u64())}"
+}
+
+fn parent_of(path: str) -> str {
+    match try std.path.parent(path) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+}
+
+fn leaf_of(path: str) -> str {
+    let view = path.trim_end()
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < view.len() {
+        if view.byte(i) == 47 { idx = i.to_i64() }
+        i = i + 1
+    }
+    if idx < 0 { return owned(view) }
+    owned(view[(idx + 1).to_u64()..view.len()])
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+pub fn create_archive() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let home = verity.core.config.home()
+    let dir = verity.core.config.backup_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; () } catch { _ => () }
+    let archive7z = "${dir}/verity-backup-${stamp()}.7z"
+    let args = Vec.new<str>()
+    args.push("a")
+    args.push("-bd")
+    args.push("-y")
+    args.push(archive7z.clone())
+    args.push(home.clone())
+    args.push("-xr!target")
+    args.push("-xr!backups")
+    args.push("-xr!*.part")
+    args.push("-xr!state.sqlite-wal")
+    args.push("-xr!state.sqlite-shm")
+    if verity.core.exec.capture_cmd("7z", args) is .Some(c) {
+        if c.ok { return Option.Some(archive7z) }
+    }
+    let tar_path = "${dir}/verity-backup-${stamp()}.tar.gz"
+    let parent = parent_of(home.clone())
+    let leaf = leaf_of(home.clone())
+    let targs = Vec.new<str>()
+    targs.push("-czf")
+    targs.push(tar_path.clone())
+    targs.push("--exclude=target")
+    targs.push("--exclude=backups")
+    targs.push("-C")
+    targs.push(parent)
+    targs.push(leaf)
+    if verity.core.exec.capture_cmd("tar", targs) is .Some(c) {
+        if c.ok { return Option.Some(tar_path) }
+    }
+    Option.None
+}
+
+pub struct UploadResult {
+    pub ok: bool,
+    pub note: str,
+}
+
+pub fn upload_to_owner(cfg: verity.core.config.Config) -> UploadResult needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let owner = match cfg.owner_id {
+        .Some(o) => o,
+        .None => return UploadResult { ok: false, note: "no owner_id configured" },
+    }
+    let bot_res = try verity.core.store.primary_bot()
+    let bot = match bot_res {
+        .Ok(.Some(b)) => b,
+        _ => return UploadResult { ok: false, note: "no bot registered" },
+    }
+    let archive = match create_archive() {
+        .Some(a) => a,
+        .None => return UploadResult { ok: false, note: "could not create backup archive" },
+    }
+    let bytes_res = try std.sys.Fs.read(archive.clone())
+    let bytes = match bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return UploadResult { ok: false, note: "could not read backup archive" },
+    }
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    let filename = leaf_of(archive.clone())
+    let sent = try verity.core.botapi.send_document_bytes(api, owner, filename, bytes, Option.Some("verity backup"))
+    match sent {
+        .Ok(_) => UploadResult { ok: true, note: archive },
+        .Err(e) => UploadResult { ok: false, note: "upload failed: ${verity.core.botapi.describe(e)}" },
+    }
+}
+

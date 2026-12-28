@@ -1,0 +1,49 @@
+namespace verity.core.mtproto_srp_tests
+
+test "srp build + parse password" {
+    let b = verity.core.mtproto_srp.build_account_get_password()
+    assert b.len() == 4
+    assert b[0] == 0xf5 && b[1] == 0x30 && b[2] == 0x8a && b[3] == 0x54
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(0x957b50fb)
+    buf.push_u32_le(4)          // flags: has_password
+    buf.push_u32_le(0x3a912d4a) // passwordKdfAlgo...
+    verity.core.mtproto.w_bytes(mut buf, std.bytes.of_str("s1"))
+    verity.core.mtproto.w_bytes(mut buf, std.bytes.of_str("s2"))
+    verity.core.mtproto.w_i32(mut buf, 3)
+    verity.core.mtproto.w_bytes(mut buf, std.bytes.of_str("pp"))
+    verity.core.mtproto.w_bytes(mut buf, std.bytes.of_str("bb"))
+    verity.core.mtproto.w_i64(mut buf, 55)
+    let info = verity.core.mtproto_srp.parse_password(std.bytes.Bytes.into_vec(move buf))
+    assert info.ok && info.has_password
+    assert info.srp_id == 55
+    assert info.g == 3
+    assert info.salt1.len() == 2 && info.salt2.len() == 2
+}
+
+test "srp calculate_2fa is deterministic and padded" {
+    let info = verity.core.mtproto_srp.PasswordInfo {
+        ok: true,
+        has_password: true,
+        srp_id: 1,
+        srp_b: vec_of(256, 7),
+        salt1: [1u8, 2, 3].to_vec(),
+        salt2: [4u8, 5, 6].to_vec(),
+        g: 3,
+        p: vec_of(256, 3),
+    }
+    let a = vec_of(256, 5)
+    let r1 = verity.core.mtproto_srp.calculate_2fa("hunter2", info.clone(), a.clone())
+    let r2 = verity.core.mtproto_srp.calculate_2fa("hunter2", info, a)
+    assert r1.0.len() == 32
+    assert r1.1.len() == 256
+    assert r1.0 == r2.0
+}
+
+fn vec_of(n: u64, v: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n { out.push(v); i = i + 1 }
+    out
+}

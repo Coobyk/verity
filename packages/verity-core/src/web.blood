@@ -1,0 +1,492 @@
+namespace verity.core.web
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn json_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, owned(body)).with_content_type("application/json; charset=utf-8")
+}
+
+fn html_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, owned(body)).with_content_type("text/html; charset=utf-8")
+}
+
+fn query_of(req: http.Request) -> str {
+    let raw = req.query()
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    if text.starts_with("?") { owned(text[1..text.len()]) } else { owned(text) }
+}
+
+fn url_decode(s: str) -> str {
+    let r = s.replace("+", " ")
+    let r2 = r.replace("%20", " ")
+    let r3 = r2.replace("%2F", "/")
+    let r4 = r3.replace("%3A", ":")
+    let r5 = r4.replace("%40", "@")
+    let r6 = r5.replace("%2C", ",")
+    owned(r6.replace("%3D", "="))
+}
+
+fn query_param(q: str, key: str) -> Option<str> {
+    for pair in q.split("&") {
+        let eq = try pair.find("=")
+        match eq {
+            .Ok(i) => {
+                if pair[0..i] == key { return Option.Some(url_decode(pair[i + 1..pair.len()])) }
+            }
+            .Err(_) => {}
+        }
+    }
+    Option.None
+}
+
+fn body_text(req: http.Request) -> str {
+    let bytes = req.body_bytes()
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+fn json_field(body: str, key: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let got = try c.get_field(key)
+    let f = match got {
+        .Ok(.Some(f)) => f,
+        _ => return Option.None,
+    }
+    match try f.as_str() {
+        .Ok(s) => Option.Some(owned(s)),
+        .Err(_) => Option.None,
+    }
+}
+
+fn settings_json() -> str needs { std.sys.Env, std.sys.Fs } {
+    let cfg = verity.core.config.Config.load()
+    let out = "["
+    let first = true
+    for spec in verity.core.config.settings() {
+        if !first { out.push(", ") }
+        first = false
+        let value = cfg.get(spec.key)
+        let set = value is .Some(_)
+        let shown = if spec.secret {
+            if set { "••••" } else { "" }
+        } else {
+            match value { .Some(v) => owned(v), .None => "" }
+        }
+        out.push("{\"key\": ${json_escape(spec.key)}, \"label\": ${json_escape(spec.label)}, \"secret\": ${spec.secret}, \"set\": ${set}, \"value\": ${json_escape(shown)}, \"default\": ${json_escape(spec.default)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn bots_json() -> str needs { sql.Db } {
+    let out = "["
+    let first = true
+    let bots_res = try verity.core.store.list_bots()
+    if bots_res is .Ok(bots) {
+        for b in bots {
+            if !first { out.push(", ") }
+            first = false
+            let user = match b.username { .Some(u) => u, .None => "" }
+            let model = match b.model { .Some(m) => m, .None => "" }
+            out.push("{\"name\": ${json_escape(b.name)}, \"username\": ${json_escape(user)}, \"provider\": ${json_escape(b.provider)}, \"model\": ${json_escape(model)}}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn reminders_json(bot: str) -> str needs { sql.Db, std.sys.Process } {
+    let out = "["
+    let first = true
+    let rems = try verity.core.reminders.list(bot)
+    if rems is .Ok(rs) {
+        for r in rs {
+            if !first { out.push(", ") }
+            first = false
+            let rec = match r.recurrence { .Some(v) => v, .None => "" }
+            out.push("{\"id\": ${r.id}, \"text\": ${json_escape(r.text)}, \"fire_at\": ${r.fire_at}, \"recurrence\": ${json_escape(rec)}, \"when\": ${json_escape(verity.core.reminders.format_reminder(r))}}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn status_json() -> str needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cfg = verity.core.config.Config.load()
+    let bots_res = try verity.core.store.list_bots()
+    let bot_count = match bots_res { .Ok(bs) => bs.len(), .Err(_) => 0 }
+    let alive = !verity.core.liveness.serve_heartbeat_stale()
+    let owner = match cfg.owner_id { .Some(o) => "$o", .None => "null".clone() }
+    "{\"ok\": true, \"bridge_alive\": $alive, \"bots\": $bot_count, \"owner_id\": $owner, \"work_model\": ${json_escape(cfg.work_model())}, \"chat_model\": ${json_escape(cfg.chat_model())}, \"web_bind\": ${json_escape(cfg.web_bind())}, \"tailscale\": ${cfg.tailscale()}, \"time\": ${verity.core.store.now_secs()}}"
+}
+
+fn parse_chat_body(body: str) -> Option<(str, str)> {
+    let bot = json_field(body, "bot") ?? return Option.None
+    let text = json_field(body, "text") ?? return Option.None
+    if text.trim().len() == 0 { return Option.None }
+    Option.Some((bot, text))
+}
+
+const DASHBOARD: str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verity</title>
+<style>
+:root{--bg:#0e1116;--panel:#161b22;--line:#2a313a;--text:#e6edf3;--muted:#8b949e;--accent:#3fb950;--accent2:#58a6ff}
+*{box-sizing:border-box}body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;gap:.75rem;padding:.75rem 1rem;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:1rem;margin:0;letter-spacing:.02em}header .dot{width:.6rem;height:.6rem;border-radius:50%;background:var(--muted)}
+header .dot.on{background:var(--accent)}header .spacer{flex:1}
+nav{display:flex;gap:.25rem}nav button{background:transparent;color:var(--muted);border:1px solid transparent;padding:.4rem .7rem;border-radius:.4rem;cursor:pointer}
+nav button.active{color:var(--text);background:#21262d;border-color:var(--line)}
+main{max-width:900px;margin:0 auto;padding:1rem}
+section{display:none}section.active{display:block}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:.6rem;padding:1rem;margin-bottom:1rem}
+label{display:block;color:var(--muted);font-size:.8rem;margin:.5rem 0 .25rem}
+input,select,textarea{width:100%;background:#0d1117;color:var(--text);border:1px solid var(--line);border-radius:.4rem;padding:.55rem .65rem;font:inherit}
+textarea{min-height:5rem;resize:vertical}button.primary{background:var(--accent);color:#04140a;border:0;border-radius:.4rem;padding:.55rem .9rem;font-weight:600;cursor:pointer}
+button.ghost{background:#21262d;color:var(--text);border:1px solid var(--line);border-radius:.4rem;padding:.5rem .8rem;cursor:pointer}
+.row{display:flex;gap:.5rem;align-items:end}
+.row>div{flex:1}.chat{display:flex;flex-direction:column;gap:.5rem;margin-bottom:.75rem}
+.msg{padding:.6rem .8rem;border-radius:.6rem;white-space:pre-wrap;line-height:1.45;max-width:85%}
+.msg.user{align-self:flex-end;background:#1f6feb33;border:1px solid #1f6feb55}
+.msg.bot{align-self:flex-start;background:#21262d;border:1px solid var(--line)}
+.msg.err{align-self:center;background:#f8514933;border:1px solid #f8514955;color:#ffb3ae}
+.pill{display:inline-block;padding:.1rem .5rem;border-radius:999px;background:#21262d;border:1px solid var(--line);font-size:.75rem;color:var(--muted);margin-right:.3rem}
+.setting{display:grid;grid-template-columns:1fr 2fr auto;gap:.6rem;align-items:center;padding:.6rem 0;border-bottom:1px solid var(--line)}
+.setting:last-child{border-bottom:0}.setting .k{font-family:ui-monospace,monospace;font-size:.85rem}.setting .hint{color:var(--muted);font-size:.75rem}
+pre{margin:0;white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:.85rem}
+.muted{color:var(--muted)}h2{font-size:.95rem;margin:0 0 .75rem}
+</style></head><body>
+<header><h1>Verity</h1><span id="alive" class="dot" title="bridge"></span><span class="spacer"></span>
+<nav><button data-tab="chat" class="active">Chat</button><button data-tab="status">Status</button><button data-tab="settings">Settings</button></nav></header>
+<main>
+<section id="tab-chat" class="active">
+<div class="card"><div class="row"><div><label>Teammate</label><select id="bot"></select></div></div>
+<div id="chat" class="chat"></div>
+<textarea id="text" placeholder="Message your teammate..."></textarea>
+<div style="margin-top:.5rem;display:flex;gap:.5rem"><button id="send" class="primary">Send</button><button id="clear" class="ghost">Clear view</button></div></div>
+</section>
+<section id="tab-status">
+<div class="card"><h2>Bridge</h2><div id="status" class="muted">loading...</div></div>
+<div class="card"><h2>Teammates</h2><div id="bots"></div></div>
+<div class="card"><div class="row"><div><label>Reminders for</label><select id="rembot"></select></div></div><div id="reminders" style="margin-top:.75rem"></div></div>
+</section>
+<section id="tab-settings">
+<div class="card"><h2>Settings</h2><div id="settings" class="muted">loading...</div></div>
+</section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const chatEl = $('#chat');
+function bubble(role, text){ const d=document.createElement('div'); d.className='msg '+role; d.textContent=text; chatEl.appendChild(d); chatEl.scrollTop=chatEl.scrollHeight; }
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));
+  document.querySelectorAll('section').forEach(s=>s.classList.toggle('active',s.id==='tab-'+b.dataset.tab));
+  if(b.dataset.tab==='status') loadStatus();
+  if(b.dataset.tab==='settings') loadSettings();
+});
+async function refreshBots(){ const r=await fetch('/api/bots'); const bots=await r.json();
+  for(const sel of [$('#bot'),$('#rembot')]){ const cur=sel.value; sel.innerHTML=bots.map(b=>`<option value="${esc(b.name)}">${esc(b.name)}${b.username?' (@'+esc(b.username)+')':''}</option>`).join(''); if(cur) sel.value=cur; }
+  return bots;
+}
+$('#send').onclick=async()=>{ const bot=$('#bot').value, text=$('#text').value.trim(); if(!text) return;
+  $('#text').value=''; bubble('user',text); const send=$('#send'); send.disabled=true;
+  try { const r=await fetch('/api/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({bot,text})}); const j=await r.json();
+    if(j.ok) bubble('bot',j.reply); else bubble('err',j.error||'turn failed');
+  } catch(e){ bubble('err',String(e)); } finally { send.disabled=false; }
+};
+$('#text').addEventListener('keydown',e=>{ if((e.ctrlKey||e.metaKey)&&e.key==='Enter') $('#send').click(); });
+$('#clear').onclick=()=>chatEl.innerHTML='';
+async function loadStatus(){ const s=await (await fetch('/api/status')).json();
+  $('#alive').classList.toggle('on',!!s.bridge_alive);
+  $('#status').innerHTML=`<span class="pill">bridge ${s.bridge_alive?'alive':'down'}</span><span class="pill">${s.bots} bots</span><span class="pill">work ${esc(s.work_model)}</span><span class="pill">chat ${esc(s.chat_model)}</span><div style="margin-top:.6rem">bind: ${esc(s.web_bind)} · tailscale ${s.tailscale?'on':'off'} · owner ${esc(s.owner_id)}</div>`;
+  const bots=await refreshBots(); $('#bots').innerHTML=bots.map(b=>`<div class="setting"><div class="k">${esc(b.name)}</div><div>${esc(b.provider)}${b.model?' · '+esc(b.model):''}</div><div class="muted">${b.username?'@'+esc(b.username):''}</div></div>`).join('');
+  loadReminders();
+}
+async function loadReminders(){ const bot=$('#rembot').value; if(!bot) return; const r=await (await fetch('/api/reminders?bot='+encodeURIComponent(bot))).json();
+  $('#reminders').innerHTML=r.length?r.map(x=>`<div class="setting"><div class="k">#${x.id}</div><div>${esc(x.text)}</div><div class="muted">${esc(x.when)}</div></div>`).join(''):'<div class="muted">No active reminders.</div>';
+}
+$('#rembot').onchange=loadReminders;
+async function loadSettings(){ const list=await (await fetch('/api/settings')).json(); const wrap=$('#settings'); wrap.classList.remove('muted'); wrap.innerHTML='';
+  for(const s of list){ const row=document.createElement('div'); row.className='setting';
+    row.innerHTML=`<div><div class="k">${esc(s.key)}</div><div class="hint">${esc(s.label)}</div></div><div><input type="${s.secret?'password':'text'}" data-key="${esc(s.key)}" value="${esc(s.value)}" placeholder="${esc(s.default||(s.set?'(set)':'(unset)'))}"></div><div><button class="ghost" data-save="${esc(s.key)}">Save</button></div>`;
+    wrap.appendChild(row);
+  }
+  wrap.querySelectorAll('button[data-save]').forEach(btn=>btn.onclick=async()=>{
+    const key=btn.dataset.save; const input=wrap.querySelector(`input[data-key="${CSS.escape(key)}"]`); const value=input.value;
+    const r=await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key,value})}); const j=await r.json();
+    btn.textContent=j.ok?'Saved':'Error'; setTimeout(()=>btn.textContent='Save',1200);
+  });
+}
+refreshBots(); fetch('/api/status').then(r=>r.json()).then(s=>$('#alive').classList.toggle('on',!!s.bridge_alive));
+</script></body></html>"#;
+
+pub fn dashboard() -> str {
+    owned(DASHBOARD)
+}
+
+// --- Routing ------------------------------------------------------------
+
+fn reason(status: u16) -> str {
+    if status == 200 { "OK" }
+    else if status == 400 { "Bad Request" }
+    else if status == 401 { "Unauthorized" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 500 { "Internal Server Error" }
+    else if status == 502 { "Bad Gateway" }
+    else if status == 503 { "Service Unavailable" }
+    else { "OK" }
+}
+
+fn html_tuple(status: u16, move body: str) -> (u16, str, str) {
+    (status, "text/html; charset=utf-8".clone(), body)
+}
+
+fn json_tuple(status: u16, move body: str) -> (u16, str, str) {
+    (status, "application/json; charset=utf-8".clone(), body)
+}
+
+fn route(method: str, path: str, query: str, body: str, webhook_secret: str) -> (u16, str, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+    let cfg = verity.core.config.Config.load()
+    if method == "GET" && path == "/" { return html_tuple(200, dashboard()) }
+    if method == "GET" && path == "/api/health" { return json_tuple(200, "{\"ok\": true}".clone()) }
+    if method == "GET" && path == "/api/status" { return json_tuple(200, status_json()) }
+    if method == "GET" && path == "/api/bots" { return json_tuple(200, bots_json()) }
+    if method == "GET" && path == "/api/settings" { return json_tuple(200, settings_json()) }
+    if method == "GET" && path == "/api/reminders" {
+        let bot = query_param(query, "bot") ?? ""
+        return json_tuple(200, reminders_json(bot))
+    }
+    if method == "GET" && path == "/api/history" {
+        let bot = query_param(query, "bot") ?? ""
+        if bot.len() == 0 { return json_tuple(400, "{\"ok\": false, \"error\": \"missing bot\"}".clone()) }
+        let limit = query_param(query, "limit").map { move v => verity.core.timeutil.parse_num(v).map { move n => n.to_u64() } ?? 6000 } ?? 6000
+        let hist = verity.core.history.read_latest(verity.core.config.bot_history_dir(bot.clone()), limit)
+        return json_tuple(200, "{\"ok\": true, \"bot\": ${json_escape(bot)}, \"text\": ${json_escape(hist)}}")
+    }
+    if method == "POST" && path == "/api/settings" {
+        let key = match json_field(body, "key") { .Some(k) => k, .None => return json_tuple(400, "{\"ok\": false, \"error\": \"missing key\"}".clone()) }
+        let raw = json_field(body, "value") ?? ""
+        let val: Option<str> = if raw.len() == 0 { Option.None } else { Option.Some(raw) }
+        match cfg.with_set(key.clone(), val) {
+            .Some(next) => if next.save() { return json_tuple(200, "{\"ok\": true}".clone()) } else { return json_tuple(500, "{\"ok\": false, \"error\": \"save failed\"}".clone()) },
+            .None => return json_tuple(400, "{\"ok\": false, \"error\": \"unknown setting\"}".clone()),
+        }
+    }
+    if method == "POST" && path == "/api/chat" {
+        match parse_chat_body(body) {
+            .Some(pair) => match verity.core.bridge.web_chat(cfg, pair.0, pair.1) {
+                .Some(answer) => return json_tuple(200, "{\"ok\": true, \"reply\": ${json_escape(answer)}}"),
+                .None => return json_tuple(502, "{\"ok\": false, \"error\": \"turn failed\"}".clone()),
+            },
+            .None => return json_tuple(400, "{\"ok\": false, \"error\": \"bad request\"}".clone()),
+        }
+    }
+    if method == "POST" && path == "/api/reminders" {
+        let bot = json_field(body, "bot") ?? ""
+        let when_spec = json_field(body, "when") ?? ""
+        let text = json_field(body, "text") ?? ""
+        if bot.len() == 0 || when_spec.len() == 0 || text.len() == 0 {
+            return json_tuple(400, "{\"ok\": false, \"error\": \"bot, when and text are required\"}".clone())
+        }
+        match verity.core.reminders.add(bot, cfg.owner_id ?? 0, when_spec, text, verity.core.store.now_secs()) {
+            .Some(r) => return json_tuple(200, "{\"ok\": true, \"id\": ${r.id}}"),
+            .None => return json_tuple(400, "{\"ok\": false, \"error\": \"could not parse time\"}".clone()),
+        }
+    }
+    if method == "GET" && path == "/connect" {
+        let token = query_param(query.clone(), "t") ?? ""
+        match verity.core.mcp.validate_token(token.clone()) {
+            .Some(preset) => {
+                let preset_opt: Option<str> = if preset.len() > 0 { Option.Some(preset) } else { Option.None }
+                return html_tuple(200, verity.core.mcp.render_connect_page(token, preset_opt, "${cfg.web_bind()}"))
+            }
+            .None => return html_tuple(404, "<h1>link expired</h1><p>Ask the bot for a fresh connect link.</p>".clone()),
+        }
+    }
+    if method == "POST" && path == "/connect" {
+        let token = query_param(query, "t") ?? ""
+        if verity.core.mcp.validate_token(token) is .None {
+            return html_tuple(404, "<h1>link expired</h1>".clone())
+        }
+        let name = verity.core.mcp.parse_form_field(body.clone(), "name")
+        let kind = verity.core.mcp.parse_form_field(body.clone(), "type")
+        let url = verity.core.mcp.parse_form_field(body.clone(), "url")
+        let command = verity.core.mcp.parse_form_field(body.clone(), "command")
+        let args = verity.core.mcp.parse_form_field(body, "args")
+        if verity.core.mcp.add_from_form(name, kind, url, command, args) {
+            return html_tuple(200, "<!doctype html><body style=\"font-family:system-ui;background:#111;color:#eee;padding:2rem\"><h1>Connected</h1><p>The MCP server is saved. You can close this page.</p></body>".clone())
+        }
+        return html_tuple(500, "<h1>Failed to save server</h1>".clone())
+    }
+    if method == "POST" && (path == "/api/webhook" || path.starts_with("/api/webhook/")) {
+        let expected = match cfg.webhook_secret { .Some(s) => s, .None => cfg.api_token ?? "" }
+        if !verity.core.webhooks.verify_secret(owned(expected), webhook_secret) {
+            return json_tuple(401, "{\"ok\": false, \"error\": \"unauthorized\"}".clone())
+        }
+        let bot_param = if path.starts_with("/api/webhook/") { owned(path[13..path.len()]) } else { "" }
+        match verity.core.webhooks.parse_webhook(body) {
+            .Some(ev) => {
+                let target = if bot_param.len() > 0 { bot_param }
+                    else if ev.bot is .Some(b) { owned(b) }
+                    else { "" }
+                let bot = match if target.len() > 0 { try verity.core.store.get_bot(target) } else { try verity.core.store.primary_bot() } {
+                    .Ok(.Some(b)) => b,
+                    _ => return json_tuple(404, "{\"ok\": false, \"error\": \"no such bot\"}".clone()),
+                }
+                let owner = cfg.owner_id ?? 0
+                if owner == 0 { return json_tuple(503, "{\"ok\": false, \"error\": \"owner_id not configured\"}".clone()) }
+                let prompt = verity.core.webhooks.format_prompt(ev)
+                let sessions = verity.core.acp.new_sessions()
+                let _ = verity.core.bridge.run_turn(mut sessions, cfg, bot, owner, prompt, Option.None, 0)
+                verity.core.acp.drop_all(move sessions)
+                return json_tuple(200, "{\"ok\": true}".clone())
+            }
+            .None => return json_tuple(400, "{\"ok\": false, \"error\": \"bad webhook body\"}".clone()),
+        }
+    }
+    json_tuple(404, "{\"ok\": false, \"error\": \"not found\"}".clone())
+}
+
+// --- Raw HTTP/1.1 server on std.sys.Net -------------------------------
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub body: str,
+    pub secret: str,
+}
+
+fn find_text(haystack: str, needle: str) -> Option<u64> {
+    let r = try haystack.find(needle)
+    match r {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+fn header_from(head: str, name: str) -> Option<str> {
+    let lower_name = std.text.lower(name)
+    for line in head.lines() {
+        let colon = try { line.find(":")? } catch { _ => continue }
+        let k = std.text.lower(line[0..colon].trim())
+        if k == lower_name {
+            return Option.Some(owned(line[colon + 1..line.len()].trim()))
+        }
+    }
+    Option.None
+}
+
+fn recv_more(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(fd, mut chunk, 16384)? } catch { _ => 0 }
+    if n == 0 { return false }
+    buf.push_bytes(chunk.view_of())
+    true
+}
+
+fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.time.wall_ns() + 5_000_000_000
+    loop {
+        let text = buf.to_str() ?? ""
+        if find_text(text, "\r\n\r\n") is .Some(_) { break }
+        if !recv_more(fd, mut buf) { return Option.None }
+        if std.time.wall_ns() > deadline { return Option.None }
+    }
+    let raw = buf.to_str() ?? ""
+    let header_end = find_text(raw, "\r\n\r\n") ?? 0
+    let head = raw[0..header_end].clone()
+    let body = raw[header_end + 4..raw.len()].clone()
+    let content_len = match header_from(head.clone(), "content-length") {
+        .Some(v) => verity.core.timeutil.parse_num(v) ?? 0,
+        .None => 0,
+    }
+    while body.len().to_i64() < content_len && std.time.wall_ns() < deadline {
+        if !recv_more(fd, mut buf) { break }
+    }
+    if body.len().to_i64() < content_len {
+        let full = buf.to_str() ?? ""
+        if full.len() > header_end + 4 {
+            body = full[header_end + 4..full.len()].clone()
+        }
+    }
+    let first_line_end = find_text(head.clone(), "\r\n") ?? head.len()
+    let request_line = head[0..first_line_end].clone()
+    let parts = request_line.split_whitespace()
+    let method = if parts.len() >= 1 { owned(parts.get_view(0) ?? "") } else { "GET".clone() }
+    let target = if parts.len() >= 2 { owned(parts.get_view(1) ?? "") } else { "/".clone() }
+    let qpos = find_text(target.clone(), "?")
+    let path = if qpos is .Some(i) { owned(target[0..i]) } else { target.clone() }
+    let query = if qpos is .Some(i) { owned(target[i + 1..target.len()]) } else { "".clone() }
+    let secret = header_from(head, "x-webhook-secret") ?? ""
+    Option.Some(HttpRequest { method, path, query, body, secret })
+}
+
+fn response_bytes(status: u16, content_type: str, body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 $status ${reason(status)}\r\n")
+    b.push_str("Content-Type: $content_type\r\n")
+    b.push_str("Content-Length: ${body.len()}\r\n")
+    b.push_str("Cache-Control: no-store\r\n")
+    b.push_str("Connection: close\r\n\r\n")
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn handle_connection(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    match read_http_request(fd) {
+        .Some(req) => {
+            let result = route(req.method, req.path, req.query, req.body, req.secret)
+            let data = response_bytes(result.0, result.1, result.2)
+            let _ = try std.sys.Net.send(fd, data)
+        }
+        .None => {
+            let data = response_bytes(400, "text/plain".clone(), "bad request".clone())
+            let _ = try std.sys.Net.send(fd, data)
+        }
+    }
+    let _ = try std.sys.Net.close(move fd)
+}
+
+fn parse_port(bind: str) -> Option<u16> {
+    let colon = try { bind.find(":")? } catch { _ => bind.len() }
+    let port_text = if colon < bind.len() { bind[colon + 1..bind.len()].trim() } else { bind.trim() }
+    match verity.core.timeutil.parse_num(port_text) {
+        .Some(n) => Option.Some(n.to_u16()),
+        .None => Option.None,
+    }
+}
+
+pub fn serve(bind: str, use_tailscale: bool) needs { std.sys.Net, std.sys.Clock, sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = parse_port(bind) ?? 7743
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    if use_tailscale {
+        if verity.core.tailscale.serve(port) {
+            std.sys.Stdio.eprintln("verity web: exposed through tailscale serve on https://<tailnet>/")
+        } else {
+            std.sys.Stdio.eprintln("verity web: tailscale serve failed; serving locally at http://127.0.0.1:$port")
+        }
+    } else {
+        std.sys.Stdio.eprintln("verity web: listening on http://127.0.0.1:$port")
+    }
+    loop {
+        if verity.core.liveness.is_asleep() { break }
+        let client = match try std.sys.Net.accept(listener) {
+            .Ok(c) => c,
+            .Err(_) => continue,
+        }
+        handle_connection(move client)
+    }
+    let _ = try std.sys.Net.close(move listener)
+}

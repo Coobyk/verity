@@ -1,0 +1,332 @@
+namespace verity.core.tests
+
+test "settings registry and config roundtrip" {
+    let cfg = verity.core.config.Config {}
+    let changed = cfg.with_set("work_model", Option.Some("agentastic:code-free-high"))
+    assert changed.is_some()
+    let next = match changed { .Some(c) => c, .None => cfg.clone() }
+    assert next.work_model is .Some(_)
+    let text = next.toml()
+    assert text.contains("work_model")
+    assert text.contains("agentastic:code-free-high")
+    let parsed = toml.parse(text)?
+    assert parsed.get_str("work_model") is .Some(_)
+    assert cfg.with_set("not_a_key", Option.Some("x")).is_none()
+    let rendered = next.render_settings()
+    assert rendered.len() == verity.core.config.settings().len()
+}
+
+test "settings clear back to default" {
+    let cfg = verity.core.config.Config {}
+    let changed = cfg.with_set("chat_model", Option.Some("m"))
+    let next = match changed { .Some(c) => c, .None => cfg.clone() }
+    assert next.chat_model() == "m"
+    assert next.chat_model is .Some(_)
+    let cleared = next.with_set("chat_model", Option.None)
+    assert cleared.is_some()
+    let c2 = match cleared { .Some(c) => c, .None => next }
+    assert c2.chat_model is .None
+}
+
+test "store bot lifecycle and kv" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        verity.core.store.init()?
+        let bot = verity.core.store.Bot {
+            name: "scout".clone(),
+            token: "tok".clone(),
+            username: Option.Some("scout_bot".clone()),
+            instructions: "be helpful".clone(),
+            provider: "echo".clone(),
+        }
+        verity.core.store.add_bot(bot)?
+        let got = verity.core.store.get_bot("scout".clone())?
+        assert got is .Some(_)
+        match got {
+            .Some(b) => assert b.token == "tok",
+            .None => assert false,
+        }
+        assert verity.core.store.list_bots()?.len() == 1
+        verity.core.store.remember("scout".clone(), "k".clone(), "v".clone())?
+        assert verity.core.store.recall("scout".clone())?.len() == 1
+        verity.core.store.kv_set("pending:scout:1:2".clone(), "hello".clone())?
+        assert verity.core.store.kv_prefix("pending:scout:".clone())?.len() == 1
+        verity.core.store.kv_del_prefix("pending:scout:".clone())?
+        assert verity.core.store.kv_get("pending:scout:1:2".clone())? is .None
+        assert verity.core.store.remove_bot("scout".clone())?
+    }
+}
+
+test "reminder time parsing" {
+    provide { std.sys.Host } {
+        let p = verity.core.reminders.parse_when("in 20m".clone(), 1_000_000_000)
+        match p {
+            .Some(pair) => {
+                assert pair.0 == 1_000_001_200
+                assert pair.1 is .None
+            }
+            .None => assert false,
+        }
+        let rec = verity.core.reminders.parse_when("every day at 09:30".clone(), 1_000_000_000)
+        match rec {
+            .Some(pair) => {
+                assert pair.1 is .Some(_)
+                match pair.1 {
+                    .Some(r) => assert r == "daily:09:30",
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+        assert verity.core.reminders.parse_when("not a time".clone(), 1_000_000_000).is_none()
+    }
+}
+
+test "history append, read and search" {
+    provide { std.sys.Host } {
+        let root = "/tmp/verity-blood-history-test-${std.time.wall_ns()}"
+        let _ = std.sys.Fs.make_dir_all(root.clone())?
+        let overflow = verity.core.history.append_turn(root.clone(), 1_700_000_000, "owner".clone(), "hello there".clone(), "scout".clone(), "hi back".clone())
+        assert !overflow
+        let latest = verity.core.history.read_latest(root.clone(), 5000)
+        assert latest.contains("hello there")
+        assert latest.contains("verity-entry")
+        let hits = verity.core.history.search(root.clone(), "hello".clone(), 10)
+        assert hits.len() >= 1
+    }
+}
+
+test "marker extraction ignores fenced code" {
+    let reply = "hello there\n```\n:::restart:::\n```\n:::remember mood = calm:::\n:::remind in 5m | stretch:::\n:::silent:::\nWorld"
+    let (clean, markers) = verity.core.bridge.extract_markers(reply)
+    assert markers.remember.len() == 1
+    assert markers.remind.len() == 1
+    assert markers.silent
+    assert markers.exit.is_none()
+    assert !clean.contains(":::remember")
+    assert clean.contains(":::restart:::")
+    assert clean.contains("World")
+}
+
+test "reply splitting and chunks" {
+    let parts = verity.core.reply.split_bubbles("one\n:::split:::\ntwo\n:::split:::\nthree")
+    assert parts.len() == 3
+    let chunks = verity.core.reply.split_markdown("line1\nline2\nline3", 10)
+    assert chunks.len() >= 2
+    for c in chunks { assert c.len() <= 10 }
+}
+
+test "webhook secret and parsing" {
+    assert verity.core.webhooks.verify_secret("topsecret".clone(), "topsecret".clone())
+    assert !verity.core.webhooks.verify_secret("topsecret".clone(), "nope".clone())
+    let ev_opt = verity.core.webhooks.parse_webhook("{\"source\": \"github\", \"text\": \"build failed\"}")
+    let ev = match ev_opt {
+        .Some(e) => e,
+        .None => { assert false; verity.core.webhooks.WebhookEvent { source: "".clone(), text: "".clone() } },
+    }
+    assert ev.source == "github"
+    assert ev.text == "build failed"
+    let prompt = verity.core.webhooks.format_prompt(ev)
+    assert prompt.contains("github")
+    assert prompt.contains("build failed")
+}
+
+test "acp model splitting" {
+    let (base, level) = verity.core.acp.model_with_level("agentastic:code-free-high".clone())
+    assert base == "agentastic:code-free"
+    match level {
+        .Some(l) => assert l == "high",
+        .None => assert false,
+    }
+    let (b2, l2) = verity.core.acp.model_with_level("other-model".clone())
+    assert b2 == "other-model"
+    assert l2.is_none()
+}
+
+test "mcp server json roundtrip" {
+    let servers = verity.core.mcp.parse_servers_json("{\"servers\": [{\"name\": \"notes\", \"type\": \"http\", \"url\": \"https://example.test/mcp\"}, {\"name\": \"local\", \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\"], \"env\": [{\"name\": \"A\", \"value\": \"B\"}]}]}")
+    assert servers.len() == 2
+    let acp = verity.core.mcp.to_acp_json(servers)
+    assert acp.len() == 2
+    assert (acp.get_view(0) ?? "").contains("notes")
+}
+
+test "bridge web chat with echo provider" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        verity.core.store.init()?
+        let bot = verity.core.store.Bot {
+            name: "echo".clone(),
+            token: "unused".clone(),
+            provider: "echo".clone(),
+        }
+        verity.core.store.add_bot(bot)?
+        let cfg = verity.core.config.Config {}
+        let reply = verity.core.bridge.web_chat(cfg, "echo".clone(), "hello there".clone())
+        match reply {
+            .Some(text) => {
+                assert text.contains("echo")
+                assert text.contains("hello there")
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "supervisor intentional restart resets crash backoff" {
+    let crashed = verity.core.supervisor.next_backoff_state(2, 1, false, false)
+    assert crashed.0 == 3
+    assert crashed.1 == 8
+    let (c0, w0) = verity.core.supervisor.next_backoff_state(2, 1, true, false)
+    assert c0 == 0
+    assert w0 == 1
+    let (c1, w1) = verity.core.supervisor.next_backoff_state(2, 1, true, true)
+    assert c1 == 0
+    assert w1 == 1
+}
+
+test "store rename bot moves memory" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        verity.core.store.init()?
+        let bot = verity.core.store.Bot { name: "old".clone(), token: "tok".clone(), provider: "echo".clone() }
+        verity.core.store.add_bot(bot)?
+        verity.core.store.remember("old".clone(), "k".clone(), "v".clone())?
+        assert verity.core.store.rename_bot("old".clone(), "new".clone())?
+        assert verity.core.store.get_bot("old".clone())? is .None
+        let got = verity.core.store.get_bot("new".clone())?
+        assert got is .Some(_)
+        assert verity.core.store.recall("new".clone())?.len() == 1
+    }
+}
+
+test "history compaction keeps recent turns and summarizes older ones" {
+    provide { std.sys.Host } {
+        let root = "/tmp/verity-blood-compact-test-${std.time.wall_ns()}"
+        let _ = std.sys.Fs.make_dir_all(root.clone())?
+        for i in 0..15 {
+            let overflow = verity.core.history.append_turn(root.clone(), 1_700_000_000 + i.to_i64(), "owner".clone(), "message $i".clone(), "bot".clone(), "reply $i".clone())
+            let _ = overflow
+        }
+        verity.core.history.compact_latest(root.clone(), 3)
+        let latest = verity.core.history.read_latest(root.clone(), 100_000)
+        assert latest.contains("Earlier conversation summary")
+        assert latest.contains("message 14")
+        assert latest.contains("message 0")
+    }
+}
+
+test "pfp renders a deterministic png" {
+    let a = verity.core.pfp.render(7, 32)
+    let b = verity.core.pfp.render(7, 32)
+    assert a.len() == b.len()
+    assert a[0] == 137
+    assert a[1] == 80
+    assert a[2] == 78
+    assert a[3] == 71
+    assert a[8] == 0
+    assert a[9] == 0
+    assert a[10] == 0
+    assert a[11] == 13
+    assert verity.core.pfp.name_seed("verity") == verity.core.pfp.name_seed("verity")
+    assert verity.core.pfp.name_seed("verity") != verity.core.pfp.name_seed("other")
+}
+
+test "pfp marker is extracted" {
+    let (clean, markers) = verity.core.bridge.extract_markers("hello\n:::pfp 42:::\n")
+    assert clean == "hello"
+    match markers.pfp {
+        .Some(seed) => assert seed == 42,
+        .None => assert false,
+    }
+    let (_, auto) = verity.core.bridge.extract_markers(":::pfp:::")
+    assert auto.pfp is .Some(0)
+}
+
+test "quick prompt routing matches work vocabulary" {
+    assert verity.core.bridge.quick_prompt("hey, how are you?")
+    assert verity.core.bridge.quick_prompt("add capitalization")
+    assert !verity.core.bridge.quick_prompt("fix the build")
+    assert !verity.core.bridge.quick_prompt("add tests to the parser")
+    assert !verity.core.bridge.quick_prompt("check /home/user/file")
+    assert !verity.core.bridge.quick_prompt("see https://example.test")
+    let long = "a".clone()
+    for i in 0..130 { long.push("a") }
+    assert !verity.core.bridge.quick_prompt(long)
+}
+
+test "acp session persists across turns" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let dir = "/tmp/verity-acp-test-${std.time.wall_ns()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let log = "${dir}/log.txt"
+        let script = "${dir}/fake.sh"
+        let body = "while IFS= read -r line; do\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}' ;;\n    *'\"method\":\"session/new\"'*) echo new >> LOGPATH; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"sess-1\"}}' ;;\n    *'\"method\":\"session/prompt\"'*) echo prompt >> LOGPATH; echo '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"pong\"}}}}'; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}' ;;\n  esac\ndone\n"
+        let filled = body.replace("LOGPATH", log.clone())
+        std.sys.Fs.write(script.clone(), std.bytes.of_str(filled))?
+        let argv = Vec.new<str>()
+        argv.push("sh".clone())
+        argv.push(script.clone())
+        let mcp = Vec.new<str>()
+        let sessions = verity.core.acp.new_sessions()
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        for _ in 0..2 {
+            let spec = verity.core.acp.PromptSpec {
+                key: "bot|spec".clone(),
+                argv: argv.clone(),
+                cwd: dir.clone(),
+                fresh_text: "full context".clone(),
+                user_text: "hello".clone(),
+                mcp_servers: mcp.clone(),
+                idle_ms: 5000u64,
+            }
+            let got = verity.core.acp.prompt_session(mut sessions, spec, cancel)
+            match got {
+                .Some(result) => assert result.reply == "pong",
+                .None => assert false,
+            }
+        }
+        assert verity.core.acp.session_count(sessions) == 1
+        verity.core.acp.drop_all(move sessions)
+        std.sync.Shared.release_atomic(move cancel)
+        let logged = std.sys.Fs.read_text(log.clone())?
+        let lines = logged.lines()
+        let news: u64 = 0
+        let prompts: u64 = 0
+        for line in lines {
+            if line.trim() == "new" { news = news + 1 }
+            if line.trim() == "prompt" { prompts = prompts + 1 }
+        }
+        assert news == 1
+        assert prompts == 2
+    }
+}
+
+test "reply splitting counts utf16 units and reopens fences" {
+    assert verity.core.reply.utf16_len("a😀") == 3
+    let parts = verity.core.reply.split_markdown_utf16("abc\ndef\nghi\n", 8)
+    assert parts.len() > 1
+    for p in parts {
+        assert verity.core.reply.utf16_len(p) <= 8
+    }
+    let fenced = "```\nline one\nline two\nline three\n```\n"
+    let chunks = verity.core.reply.split_markdown_utf16(fenced, 20)
+    assert chunks.len() > 1
+    for c in chunks {
+        assert c.starts_with("```")
+    }
+}
+
+test "deathwatch ledger deduplicates reports" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        verity.core.store.init()?
+        let bot = verity.core.store.Bot {
+            name: "Healthity".clone(),
+            token: "123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw".clone(),
+            provider: "echo".clone(),
+        }
+        verity.core.store.add_bot(bot)?
+        let picked = verity.core.deathwatch.report_bot()
+        match picked {
+            .Some(b) => assert b.name == "Healthity",
+            .None => assert false,
+        }
+    }
+}

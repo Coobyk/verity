@@ -1,0 +1,467 @@
+namespace verity.core.botapi
+
+pub const API_BASE: str = "https://api.telegram.org"
+
+@derive(std.Json, std.Eq)
+pub struct User {
+    pub id: i64 = 0,
+    pub is_bot: bool = false,
+    pub first_name: str = "",
+    pub username: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Chat {
+    pub id: i64 = 0,
+    pub kind: str = "private",
+    pub title: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct PhotoSize {
+    pub file_id: str = "",
+    pub file_size: Option<i64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Document {
+    pub file_id: str = "",
+    pub file_name: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    pub file_size: Option<i64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Voice {
+    pub file_id: str = "",
+    pub duration: i64 = 0,
+    pub mime_type: Option<str> = .None,
+    pub file_size: Option<i64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Audio {
+    pub file_id: str = "",
+    pub duration: i64 = 0,
+    pub file_name: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    pub file_size: Option<i64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TextQuote {
+    pub text: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct Message {
+    pub message_id: i64 = 0,
+    pub from: Option<User> = .None,
+    pub chat: Chat = Chat {},
+    pub date: i64 = 0,
+    pub text: Option<str> = .None,
+    pub caption: Option<str> = .None,
+    pub photo: Option<Vec<PhotoSize>> = .None,
+    pub document: Option<Document> = .None,
+    pub voice: Option<Voice> = .None,
+    pub audio: Option<Audio> = .None,
+    pub quote: Option<TextQuote> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CallbackQuery {
+    pub id: str = "",
+    pub data: Option<str> = .None,
+    pub message: Option<Message> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct StoppedMessageGeneration {
+    pub chat: Chat = Chat {},
+    pub draft_id: Option<i64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Update {
+    pub update_id: i64 = 0,
+    pub message: Option<Message> = .None,
+    pub edited_message: Option<Message> = .None,
+    pub callback_query: Option<CallbackQuery> = .None,
+    pub stopped_message_generation: Option<StoppedMessageGeneration> = .None,
+}
+
+@derive(std.Json)
+struct UserEnvelope {
+    ok: bool = false,
+    result: Option<User> = .None,
+    error_code: Option<i64> = .None,
+    description: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct MessageEnvelope {
+    ok: bool = false,
+    result: Option<Message> = .None,
+    error_code: Option<i64> = .None,
+    description: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct UpdatesEnvelope {
+    ok: bool = false,
+    result: Option<Vec<Update>> = .None,
+    error_code: Option<i64> = .None,
+    description: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct BoolEnvelope {
+    ok: bool = false,
+    result: Option<bool> = .None,
+    error_code: Option<i64> = .None,
+    description: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct FileEnvelope {
+    ok: bool = false,
+    result: Option<TgFile> = .None,
+    error_code: Option<i64> = .None,
+    description: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TgFile {
+    pub file_id: str = "",
+    pub file_path: Option<str> = .None,
+    pub file_size: Option<i64> = .None,
+}
+
+pub enum TgError {
+    Http,
+    Decode,
+    Api { code: i64, description: str },
+}
+
+@derive(std.Json, std.Eq)
+pub struct BotApi {
+    pub token: str,
+    pub base: str = API_BASE,
+}
+
+fn api_error_code(code: Option<i64>) -> i64 {
+    code ?? -1
+}
+
+fn api_error_text(desc: Option<str>) -> str {
+    let t = desc ?? "unknown"
+    t.clone()
+}
+
+fn with_content_type(move req0: http.ClientRequest, ct: str) -> http.ClientRequest fails { TgError } {
+    let r = try { req0.with_header("content-type", ct)? }
+    match r {
+        .Ok(x) => x,
+        .Err(_) => fail TgError.Http {},
+    }
+}
+
+fn post_json(api: BotApi, method: str, body: str) -> str needs { http.Client } fails { TgError } {
+    let url = "${api.base}/bot${api.token}/$method"
+    let req0 = http.ClientRequest.post(url).with_text_body(body)
+    let req = with_content_type(move req0, "application/json")?
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(_) => fail TgError.Http {},
+    }
+    match try resp.text() {
+        .Ok(t) => t,
+        .Err(_) => fail TgError.Http {},
+    }
+}
+
+fn post_json_result(api: BotApi, method: str, body: str) -> str needs { http.Client } fails { TgError } {
+    post_json(api, method, body)?
+}
+
+fn check_message(move env: MessageEnvelope) -> Message fails { TgError } {
+    if env.ok {
+        return env.result ?? Message {}
+    }
+    fail TgError.Api { code: api_error_code(env.error_code), description: api_error_text(env.description) }
+}
+
+fn check_bool(env: BoolEnvelope) fails { TgError } {
+    if env.ok { return () }
+    fail TgError.Api { code: api_error_code(env.error_code), description: api_error_text(env.description) }
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+pub fn describe(err: TgError) -> str {
+    match err {
+        .Http => "http error".clone(),
+        .Decode => "response decode error".clone(),
+        .Api { code, description } => "api $code: $description",
+    }
+}
+
+pub fn api_for(token: str) -> BotApi needs { std.sys.Env } {
+    let base = match std.sys.Env.var("VERITY_API_BASE") { .Some(b) => owned(b), .None => API_BASE.clone() }
+    BotApi { token: owned(token), base }
+}
+
+pub fn get_me(api: BotApi) -> User needs { http.Client } fails { TgError } {
+    let text = post_json(api, "getMe", "{}")?
+    let env = match try std.json.decode<UserEnvelope>(text) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    if env.ok {
+        return env.result ?? User {}
+    }
+    fail TgError.Api { code: api_error_code(env.error_code), description: api_error_text(env.description) }
+}
+
+pub fn delete_my_commands(api: BotApi) needs { http.Client } fails { TgError } {
+    let text = post_json(api, "deleteMyCommands", "{}")?
+    let env = match try std.json.decode<BoolEnvelope>(text) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn get_updates(api: BotApi, offset: i64, timeout: u32) -> Vec<Update> needs { http.Client } fails { TgError } {
+    let body = "{\"offset\": $offset, \"timeout\": $timeout, \"allowed_updates\": [\"message\", \"edited_message\", \"callback_query\", \"stopped_message_generation\"]}"
+    let text = post_json(api, "getUpdates", body)?
+    let env = match try std.json.decode<UpdatesEnvelope>(text) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    if env.ok {
+        return env.result ?? Vec.new<Update>()
+    }
+    fail TgError.Api { code: api_error_code(env.error_code), description: api_error_text(env.description) }
+}
+
+fn reply_json(reply_to: Option<i64>) -> str {
+    match reply_to {
+        .Some(m) => ", \"reply_parameters\": {\"message_id\": $m, \"allow_sending_without_reply\": true}",
+        .None => "",
+    }
+}
+
+pub fn send_message(api: BotApi, chat_id: i64, text: str, reply_to: Option<i64>) -> Message needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"text\": ${std.json.encode(text)}${reply_json(reply_to)}}"
+    let resp = post_json(api, "sendMessage", body)?
+    let env = match try std.json.decode<MessageEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_message(env)?
+}
+
+pub fn send_markdown_message(api: BotApi, chat_id: i64, text: str, reply_to: Option<i64>) -> Message needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"text\": ${std.json.encode(text)}, \"parse_mode\": \"Markdown\"${reply_json(reply_to)}}"
+    let resp = post_json(api, "sendMessage", body)?
+    let env = match try std.json.decode<MessageEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_message(env)?
+}
+
+pub fn send_rich_message(api: BotApi, chat_id: i64, markdown: str, reply_to: Option<i64>) -> Message needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"rich_message\": {\"markdown\": ${std.json.encode(markdown)}}${reply_json(reply_to)}}"
+    let resp = post_json(api, "sendRichMessage", body)?
+    let env = match try std.json.decode<MessageEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_message(env)?
+}
+
+pub fn send_message_draft(api: BotApi, chat_id: i64, draft_id: i64, text: str, can_stop: bool) needs { http.Client } fails { TgError } {
+    let stop = if can_stop { "true" } else { "false" }
+    let body = "{\"chat_id\": $chat_id, \"draft_id\": $draft_id, \"text\": ${std.json.encode(text)}, \"can_stop\": $stop}"
+    let _ = post_json(api, "sendMessageDraft", body)?
+}
+
+pub fn send_rich_message_draft(api: BotApi, chat_id: i64, draft_id: i64, markdown: str, can_stop: bool) needs { http.Client } fails { TgError } {
+    let stop = if can_stop { "true" } else { "false" }
+    let body = "{\"chat_id\": $chat_id, \"draft_id\": $draft_id, \"rich_message\": {\"markdown\": ${std.json.encode(markdown)}}, \"can_stop\": $stop}"
+    let _ = post_json(api, "sendRichMessageDraft", body)?
+}
+
+pub fn edit_message(api: BotApi, chat_id: i64, message_id: i64, text: str) needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"message_id\": $message_id, \"text\": ${std.json.encode(text)}}"
+    let resp = post_json(api, "editMessageText", body)?
+    let _ = resp
+}
+
+pub fn delete_message(api: BotApi, chat_id: i64, message_id: i64) needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"message_id\": $message_id}"
+    let resp = post_json(api, "deleteMessage", body)?
+    let env = match try std.json.decode<BoolEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn send_chat_action(api: BotApi, chat_id: i64, action: str) needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"action\": ${std.json.encode(action)}}"
+    let resp = post_json(api, "sendChatAction", body)?
+    let env = match try std.json.decode<BoolEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn set_reaction(api: BotApi, chat_id: i64, message_id: i64, emoji: str) needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"message_id\": $message_id, \"reaction\": [{\"type\": \"emoji\", \"emoji\": ${std.json.encode(emoji)}}]}"
+    let resp = post_json(api, "setMessageReaction", body)?
+    let env = match try std.json.decode<BoolEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn clear_reaction(api: BotApi, chat_id: i64, message_id: i64) needs { http.Client } fails { TgError } {
+    let body = "{\"chat_id\": $chat_id, \"message_id\": $message_id, \"reaction\": []}"
+    let resp = post_json(api, "setMessageReaction", body)?
+    let env = match try std.json.decode<BoolEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn answer_callback_query(api: BotApi, id: str, text: Option<str>) needs { http.Client } fails { TgError } {
+    let text_json = match text {
+        .Some(t) => ", \"text\": ${std.json.encode(t)}",
+        .None => "",
+    }
+    let body = "{\"callback_query_id\": ${std.json.encode(id)}$text_json}"
+    let resp = post_json(api, "answerCallbackQuery", body)?
+    let env = match try std.json.decode<BoolEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn get_file(api: BotApi, file_id: str) -> TgFile needs { http.Client } fails { TgError } {
+    let body = "{\"file_id\": ${std.json.encode(file_id)}}"
+    let resp = post_json(api, "getFile", body)?
+    let env = match try std.json.decode<FileEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    if env.ok {
+        return env.result ?? TgFile {}
+    }
+    fail TgError.Api { code: api_error_code(env.error_code), description: api_error_text(env.description) }
+}
+
+pub fn download_file(api: BotApi, file_path: str) -> Vec<u8> needs { http.Client } fails { TgError } {
+    let url = "${api.base}/file/bot${api.token}/$file_path"
+    let req = http.ClientRequest.get(url)
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(_) => fail TgError.Http {},
+    }
+    let bytes = resp.bytes()
+    let out = Vec.new<u8>()
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
+pub fn set_profile_photo(api: BotApi, png: Vec<u8>) needs { http.Client } fails { TgError } {
+    // Multipart form: photo + chat-less upload.
+    let boundary = "----verityboundary7e2c"
+    let body = std.bytes.Bytes.new()
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"pfp.png\"\r\nContent-Type: image/png\r\n\r\n")
+    body.push_bytes(png)
+    body.push_str("\r\n--$boundary--\r\n")
+    let url = "${api.base}/bot${api.token}/setProfilePhoto"
+    let req0 = http.ClientRequest.post(url).with_bytes_body(std.bytes.Bytes.into_vec(move body))
+    let req = with_content_type(move req0, "multipart/form-data; boundary=$boundary")?
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(_) => fail TgError.Http {},
+    }
+    let text = match try resp.text() {
+        .Ok(t) => t,
+        .Err(_) => fail TgError.Http {},
+    }
+    let env = match try std.json.decode<BoolEnvelope>(text) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_bool(env)?
+}
+
+pub fn send_document_bytes(api: BotApi, chat_id: i64, filename: str, data: Vec<u8>, caption: Option<str>) -> Message needs { http.Client } fails { TgError } {
+    let boundary = "----verityboundary9a41"
+    let body = std.bytes.Bytes.new()
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n$chat_id\r\n")
+    if caption is .Some(c) {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n")
+        body.push_str(c)
+        body.push_str("\r\n")
+    }
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"document\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_bytes(data)
+    body.push_str("\r\n--$boundary--\r\n")
+    let url = "${api.base}/bot${api.token}/sendDocument"
+    let req0 = http.ClientRequest.post(url).with_bytes_body(std.bytes.Bytes.into_vec(move body))
+    let req = with_content_type(move req0, "multipart/form-data; boundary=$boundary")?
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(_) => fail TgError.Http {},
+    }
+    let text = match try resp.text() {
+        .Ok(t) => t,
+        .Err(_) => fail TgError.Http {},
+    }
+    let env = match try std.json.decode<MessageEnvelope>(text) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_message(env)?
+}
+
+pub fn send_buttons(api: BotApi, chat_id: i64, text: str, rows: Vec<Vec<(str, str)>>) -> Message needs { http.Client } fails { TgError } {
+    let kb = "["
+    let rfirst = true
+    for row in rows {
+        if !rfirst { kb.push(", ") }
+        rfirst = false
+        kb.push("[")
+        let cfirst = true
+        for btn in row {
+            if !cfirst { kb.push(", ") }
+            cfirst = false
+            kb.push("{\"text\": ${std.json.encode(btn.0)}, \"callback_data\": ${std.json.encode(btn.1)}}")
+        }
+        kb.push("]")
+    }
+    kb.push("]")
+    let body = "{\"chat_id\": $chat_id, \"text\": ${std.json.encode(text)}, \"reply_markup\": {\"inline_keyboard\": $kb}}"
+    let resp = post_json(api, "sendMessage", body)?
+    let env = match try std.json.decode<MessageEnvelope>(resp) {
+        .Ok(e) => e,
+        .Err(_) => fail TgError.Decode {},
+    }
+    check_message(env)?
+}

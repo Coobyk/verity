@@ -1,0 +1,241 @@
+namespace verity.core.mtproto_srp
+
+// Telegram SRP-6a two-factor password check (account.getPassword +
+// auth.checkPassword). Mirrors grammers-crypto's two_factor_auth.
+
+pub struct PasswordInfo {
+    pub ok: bool = false
+    pub has_password: bool = false
+    pub srp_id: i64 = 0
+    pub srp_b: Vec<u8> = Vec.new<u8>()
+    pub salt1: Vec<u8> = Vec.new<u8>()
+    pub salt2: Vec<u8> = Vec.new<u8>()
+    pub g: i32 = 0
+    pub p: Vec<u8> = Vec.new<u8>()
+}
+
+fn rd_u32(bytes: Vec<u8>, off: u64) -> u32 {
+    if off + 4 > bytes.len() { return 0 }
+    bytes[off].to_u32() | (bytes[off + 1].to_u32() << 8) | (bytes[off + 2].to_u32() << 16) | (bytes[off + 3].to_u32() << 24)
+}
+
+fn rd_i64(bytes: Vec<u8>, off: u64) -> i64 {
+    if off + 8 > bytes.len() { return 0 }
+    let lo = bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8) | (bytes[off + 2].to_u64() << 16) | (bytes[off + 3].to_u64() << 24)
+    let hi = bytes[off + 4].to_u64() | (bytes[off + 5].to_u64() << 8) | (bytes[off + 6].to_u64() << 16) | (bytes[off + 7].to_u64() << 24)
+    (lo | (hi << 32)).to_i64()
+}
+
+fn rd_tl_bytes(bytes: Vec<u8>, pos0: u64) -> (Vec<u8>, u64) {
+    let l = if pos0 < bytes.len() { bytes[pos0].to_u64() } else { return (Vec.new<u8>(), bytes.len()) }
+    if pos0 + 1 > bytes.len() { return (Vec.new<u8>(), bytes.len()) }
+    let len0 = if l == 254 {
+        if pos0 + 4 > bytes.len() { return (Vec.new<u8>(), bytes.len()) }
+        bytes[pos0 + 1].to_u64() | (bytes[pos0 + 2].to_u64() << 8) | (bytes[pos0 + 3].to_u64() << 16)
+    } else { l }
+    let prefix: u64 = if l == 254 { 4 } else { 1 }
+    let start = pos0 + prefix
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < len0 && start + i < bytes.len() { out.push(bytes[start + i]); i = i + 1 }
+    let pad = (4 - ((len0 + prefix) % 4)) % 4
+    (out, start + len0 + pad)
+}
+
+pub fn build_account_get_password() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0x548a30f5)
+    verity.core.mtproto.bytes_of(move b)
+}
+
+pub fn parse_password(bytes: Vec<u8>) -> PasswordInfo {
+    if rd_u32(bytes.clone(), 0) != 0x957b50fb { return PasswordInfo {} }
+    let p: u64 = 4
+    let flags = rd_u32(bytes.clone(), p).to_u64()
+    p = p + 4
+    // flags.0?true has_recovery and flags.1?true has_secure_values are bare
+    // flags: no bytes on the wire.
+    let has_password = (flags & 4) != 0
+    let info = PasswordInfo { ok: true, has_password: has_password }
+    if has_password {
+        // current_algo: PasswordKdfAlgo
+        let algo = rd_u32(bytes.clone(), p)
+        p = p + 4
+        if algo == 0x3a912d4a {
+            let s1 = rd_tl_bytes(bytes.clone(), p)
+            p = s1.1
+            let s2 = rd_tl_bytes(bytes.clone(), p)
+            p = s2.1
+            info.salt1 = s1.0
+            info.salt2 = s2.0
+            info.g = rd_u32(bytes.clone(), p).to_i32()
+            p = p + 4
+            let pp = rd_tl_bytes(bytes.clone(), p)
+            p = pp.1
+            info.p = pp.0
+        }
+        let sb = rd_tl_bytes(bytes.clone(), p)
+        p = sb.1
+        info.srp_b = sb.0
+        info.srp_id = rd_i64(bytes.clone(), p)
+    }
+    info
+}
+
+// --- SRP math -----------------------------------------------------------
+
+fn xor32(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 32 && i < a.len() && i < b.len() {
+        out.push(a[i] ^ b[i])
+        i = i + 1
+    }
+    out
+}
+
+fn cat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for p in parts { for b in p { out.push(b) } }
+    out
+}
+
+fn sha256_of(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let h = std.crypto.sha256(cat(parts))
+    let out = Vec.new<u8>()
+    for b in h { out.push(b) }
+    out
+}
+
+fn pad256(v: Vec<u8>) -> Vec<u8> {
+    if v.len() >= 256 {
+        let out = Vec.new<u8>()
+        let start = v.len() - 256
+        let i: u64 = start
+        while i < v.len() { out.push(v[i]); i = i + 1 }
+        return out
+    }
+    let out = Vec.new<u8>()
+    let pad = 256 - v.len()
+    let i: u64 = 0
+    while i < pad { out.push(0); i = i + 1 }
+    for b in v { out.push(b) }
+    out
+}
+
+fn hmac_sha512(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let m = std.crypto.HmacSha512.new(key)
+    std.crypto.HmacSha512.update(mut m, data)
+    let out = std.crypto.HmacSha512.finish(mut m)
+    let v = Vec.new<u8>()
+    for b in out { v.push(b) }
+    v
+}
+
+/// PBKDF2-HMAC-SHA512 with one 64-byte output block.
+fn pbkdf2_sha512(password: Vec<u8>, salt: Vec<u8>, iterations: u64) -> Vec<u8> {
+    let s1 = cat([salt.clone(), [0u8, 0u8, 0u8, 1u8].to_vec()])
+    let u = hmac_sha512(password.clone(), s1)
+    let acc = Vec.new<u8>()
+    for b in u.clone() { acc.push(b) }
+    let i: u64 = 1
+    while i < iterations {
+        u = hmac_sha512(password.clone(), u)
+        let k: u64 = 0
+        while k < acc.len() { acc[k] = acc[k] ^ u[k]; k = k + 1 }
+        i = i + 1
+    }
+    acc
+}
+
+fn sh(data: Vec<u8>, salt: Vec<u8>) -> Vec<u8> {
+    sha256_of([salt.clone(), data.clone(), salt.clone()])
+}
+
+fn ph1(password: Vec<u8>, salt1: Vec<u8>, salt2: Vec<u8>) -> Vec<u8> {
+    sh(sh(password, salt1), salt2)
+}
+
+fn ph2(password: Vec<u8>, salt1: Vec<u8>, salt2: Vec<u8>) -> Vec<u8> {
+    let h1 = ph1(password, salt1.clone(), salt2.clone())
+    let dk = pbkdf2_sha512(h1, salt1, 100000)
+    sh(dk, salt2)
+}
+
+fn modpow_bytes(base: Vec<u8>, exp: Vec<u8>, m: Vec<u8>) -> Vec<u8> {
+    let b = verity.core.mtproto.bytes_to_bigint(base)
+    let e = verity.core.mtproto.bytes_to_bigint(exp)
+    let mm = verity.core.mtproto.bytes_to_bigint(m)
+    let r = verity.core.mtproto.bigint_modpow(b, e, mm)
+    verity.core.mtproto.bigint_min_bytes(r)
+}
+
+fn modmul(a: Vec<u8>, b: Vec<u8>, m: Vec<u8>) -> Vec<u8> {
+    let big_a = verity.core.mtproto.bytes_to_bigint(a)
+    let big_b = verity.core.mtproto.bytes_to_bigint(b)
+    let big_m = verity.core.mtproto.bytes_to_bigint(m)
+    let prod = std.bigint.BigInt.mul(big_a, big_b)
+    let rem = std.bigint.BigInt.rem(prod, big_m) ?? std.bigint.BigInt.zero()
+    verity.core.mtproto.bigint_min_bytes(rem)
+}
+
+fn modsub(a: Vec<u8>, b: Vec<u8>, m: Vec<u8>) -> Vec<u8> {
+    let big_a = verity.core.mtproto.bytes_to_bigint(a)
+    let big_b = verity.core.mtproto.bytes_to_bigint(b)
+    let big_m = verity.core.mtproto.bytes_to_bigint(m)
+    let diff = std.bigint.BigInt.sub(big_a, big_b)
+    let rem = std.bigint.BigInt.rem(diff, big_m) ?? std.bigint.BigInt.zero()
+    let rem2 = if std.bigint.BigInt.is_neg(rem) { std.bigint.BigInt.add(rem, big_m) } else { rem }
+    verity.core.mtproto.bigint_min_bytes(rem2)
+}
+
+fn modadd(a: Vec<u8>, b: Vec<u8>, m: Vec<u8>) -> Vec<u8> {
+    let big_a = verity.core.mtproto.bytes_to_bigint(a)
+    let big_b = verity.core.mtproto.bytes_to_bigint(b)
+    let big_m = verity.core.mtproto.bytes_to_bigint(m)
+    let sum = std.bigint.BigInt.add(big_a, big_b)
+    let rem = std.bigint.BigInt.rem(sum, big_m) ?? std.bigint.BigInt.zero()
+    verity.core.mtproto.bigint_min_bytes(rem)
+}
+
+/// Compute (M1, A) for the SRP check with a random 256-byte `a`.
+pub fn calculate_2fa(password: str, info: PasswordInfo, a_rand: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let p = info.p.clone()
+    let gb = pad256(info.srp_b.clone())
+    let a = pad256(a_rand)
+    let g_small = Vec.new<u8>()
+    g_small.push(info.g.to_u8())
+    let g_hash = pad256(g_small)
+    let k = sha256_of([p.clone(), g_hash.clone()])
+    let big_g = {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(info.g.to_u8())
+        verity.core.mtproto.bytes_of(move b)
+    }
+    let g_a = modpow_bytes(big_g.clone(), a.clone(), p.clone())
+    let g_a_pad = pad256(g_a)
+    let u = sha256_of([g_a_pad.clone(), gb.clone()])
+    let x = ph2(std.bytes.of_str(password).view_of().to_vec(), info.salt1.clone(), info.salt2.clone())
+    let v = modpow_bytes(big_g.clone(), x.clone(), p.clone())
+    let k_v = modmul(k, v, p.clone())
+    let t = modsub(gb.clone(), k_v, p.clone())
+    let ux = modmul(u, x, p.clone())
+    let exp = modadd(a.clone(), ux, p.clone())
+    let s_a = modpow_bytes(t, exp, p.clone())
+    let k_a = sha256_of([pad256(s_a)])
+    let h_p = sha256_of([p.clone()])
+    let h_g = sha256_of([g_hash])
+    let p_xor_g = xor32(h_p, h_g)
+    let m1 = sha256_of([p_xor_g, sha256_of([info.salt1.clone()]), sha256_of([info.salt2.clone()]), g_a_pad.clone(), gb, k_a])
+    (m1, g_a_pad)
+}
+
+pub fn build_check_password(srp_id: i64, a_bytes: Vec<u8>, m1: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    verity.core.mtproto.w_u32(mut b, 0xd18b4d16)
+    verity.core.mtproto.w_u32(mut b, 0xd27ff082)  // inputCheckPasswordSRP
+    verity.core.mtproto.w_i64(mut b, srp_id)
+    verity.core.mtproto.w_bytes(mut b, a_bytes)
+    verity.core.mtproto.w_bytes(mut b, m1)
+    verity.core.mtproto.bytes_of(move b)
+}

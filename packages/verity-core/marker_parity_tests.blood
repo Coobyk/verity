@@ -1,0 +1,140 @@
+namespace verity.core.marker_parity_tests
+
+fn pair_eq(actual: Vec<(str, str)>, expected: Vec<(str, str)>) -> bool {
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        match (actual.get_view(i), expected.get_view(i)) {
+            (.Some(a), .Some(e)) => {
+                if a.0 != e.0 || a.1 != e.1 { return false }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn opt_list_eq(actual: Vec<Option<str>>, expected: Vec<Option<str>>) -> bool {
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        match (actual.get_view(i), expected.get_view(i)) {
+            (.Some(.Some(a)), .Some(.Some(e))) => if a != e { return false },
+            (.Some(.None), .Some(.None)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+test "marker parity: strips remember markers" {
+    let reply = "Here you go.\n:::remember color = blue:::\nDone!"
+    let (clean, m) = verity.core.bridge.extract_markers(reply)
+    assert clean == "Here you go.\nDone!"
+    let expected = Vec.new<(str, str)>()
+    expected.push(("color".clone(), "blue".clone()))
+    assert pair_eq(m.remember, expected)
+}
+
+test "marker parity: parses tell and spawn" {
+    let reply = "On it.\n:::tell scout: price check LIS:::\n:::spawn draft: write a haiku:::"
+    let (clean, m) = verity.core.bridge.extract_markers(reply)
+    assert clean == "On it."
+    let tell = Vec.new<(str, str)>()
+    tell.push(("scout".clone(), "price check LIS".clone()))
+    assert pair_eq(m.tell, tell)
+    let spawn = Vec.new<(str, str)>()
+    spawn.push(("draft".clone(), "write a haiku".clone()))
+    assert pair_eq(m.spawn, spawn)
+}
+
+test "marker parity: drops malformed markers quietly" {
+    let reply = "ok\n:::remember novalue:::\n:::tell nobody:::\n:::unknown x:::"
+    let (clean, m) = verity.core.bridge.extract_markers(reply)
+    assert clean == "ok"
+    assert m.remember.len() == 0
+    assert m.tell.len() == 0
+    assert m.spawn.len() == 0
+}
+
+test "marker parity: restart markers respect code fences" {
+    let cases = Vec.new<str>()
+    cases.push("```\n:::restart:::\n```".clone())
+    cases.push("~~~rust\n:::restart:::\n~~~".clone())
+    cases.push("````text\n```\n:::restart:::\n````".clone())
+    cases.push("~~~\n```\n:::restart:::\n~~~".clone())
+    cases.push("```\n```not a closer\n:::restart:::\n```".clone())
+    cases.push("```\n:::restart:::".clone())
+    cases.push("   ```rust\n:::restart:::\n   ```".clone())
+    cases.push("`:::restart:::`".clone())
+    cases.push("Example: `:::restart:::`".clone())
+    cases.push("".clone())
+    for reply in cases {
+        let (clean, m) = verity.core.bridge.extract_markers(reply)
+        assert m.exit.is_none()
+        assert clean == reply.trim()
+    }
+}
+
+test "marker parity: restart markers outside code fences" {
+    let cases = Vec.new<str>()
+    cases.push(":::restart:::".clone())
+    cases.push("```rust\nexample\n```\n:::restart:::".clone())
+    cases.push("~~~\nexample\n~~~~\n:::restart:::".clone())
+    cases.push(":::restart:::\n```\n:::shutdown:::\n```".clone())
+    cases.push("text with ``` inline\n:::restart:::".clone())
+    for reply in cases {
+        let (_, m) = verity.core.bridge.extract_markers(reply)
+        assert m.exit is .Some("restart")
+    }
+}
+
+test "marker parity: parses exit markers" {
+    let (clean, m) = verity.core.bridge.extract_markers("bye\n:::shutdown:::")
+    assert clean == "bye"
+    assert m.exit is .Some("shutdown")
+    let (_, m2) = verity.core.bridge.extract_markers("brb\n:::restart:::")
+    assert m2.exit is .Some("restart")
+}
+
+test "marker parity: parses reminder markers" {
+    let reply = "sure\n:::remind in 20m | stretch:::\n:::remind tomorrow 09:00 | standup:::"
+    let (clean, m) = verity.core.bridge.extract_markers(reply)
+    assert clean == "sure"
+    let expected = Vec.new<(str, str)>()
+    expected.push(("in 20m".clone(), "stretch".clone()))
+    expected.push(("tomorrow 09:00".clone(), "standup".clone()))
+    assert pair_eq(m.remind, expected)
+}
+
+test "marker parity: parses reminder cancel marker" {
+    let (clean, m) = verity.core.bridge.extract_markers("gone\n:::remind_cancel 42:::")
+    assert clean == "gone"
+    assert m.remind_cancel.len() == 1
+    let zero: i64 = 0
+    let id = m.remind_cancel.get_view(0) ?? zero
+    assert id == 42
+}
+
+test "marker parity: parses mcp link with and without preset" {
+    let (clean, m) = verity.core.bridge.extract_markers("connect\n:::mcp_link:::\n:::mcp_link notion:::")
+    assert clean == "connect"
+    let expected = Vec.new<Option<str>>()
+    expected.push(Option.None)
+    expected.push(Option.Some("notion".clone()))
+    assert opt_list_eq(m.mcp_link, expected)
+}
+
+test "marker parity: parses silent marker" {
+    let (clean, m) = verity.core.bridge.extract_markers(":::silent:::")
+    assert clean == ""
+    assert m.silent
+}
+
+test "marker parity: split marker survives extraction on its own line" {
+    let reply = "first\n:::split:::\nsecond"
+    let (clean, _) = verity.core.bridge.extract_markers(reply)
+    assert clean == reply
+    let bubbles = verity.core.reply.split_bubbles(clean)
+    assert bubbles.len() == 2
+    assert (bubbles.get_view(0) ?? "") == "first"
+    assert (bubbles.get_view(1) ?? "") == "second"
+}

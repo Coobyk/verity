@@ -1,0 +1,66 @@
+namespace verity.core.webhooks
+
+pub struct WebhookEvent {
+    pub bot: Option<str> = .None
+    pub source: str
+    pub text: str
+}
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => Option.None }
+}
+
+fn str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    match field(c, key) {
+        .Some(v) => match try v.as_str() {
+            .Ok(s) => Option.Some(owned(s)),
+            .Err(_) => Option.None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn verify_secret(expected: str, provided: str) -> bool {
+    if expected.len() == 0 { return false }
+    if expected.len() != provided.len() { return false }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < expected.len() {
+        diff = diff | (expected.byte(i) ^ provided.byte(i))
+        i = i + 1
+    }
+    diff == 0
+}
+
+pub fn parse_webhook(body: str) -> Option<WebhookEvent> {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let source = str_field(c, "source") ?? str_field(c, "service") ?? str_field(c, "repository") ?? "webhook"
+    let text = ""
+    if str_field(c, "text") is .Some(v) { text = v }
+    else if str_field(c, "message") is .Some(v) { text = v }
+    else if str_field(c, "content") is .Some(v) { text = v }
+    else {
+        let title = str_field(c, "title") ?? ""
+        let body_text = str_field(c, "body") ?? ""
+        text = if title.len() > 0 && body_text.len() > 0 { "${title}\n\n${body_text}" }
+            else if title.len() > 0 { title }
+            else { body_text }
+    }
+    if text.trim().len() == 0 {
+        // Fall back to the raw JSON so nothing is lost.
+        text = owned(trimmed)
+    }
+    Option.Some(WebhookEvent { bot: str_field(c, "bot"), source, text })
+}
+
+pub fn format_prompt(ev: WebhookEvent) -> str {
+    "A webhook event arrived from ${ev.source}:\n\n${ev.text}\n\nSummarize what happened and whether the owner needs to be told. Reply casually; use :::silent::: only if it truly needs no reaction."
+}
