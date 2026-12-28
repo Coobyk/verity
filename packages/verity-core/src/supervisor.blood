@@ -114,7 +114,6 @@ pub fn run(serve_args: Vec<str>, self_update: bool) needs { sql.Db, http.Client,
         let stderr_buf = std.bytes.Bytes.new()
         let quick_crash: bool = false
         let intentional: bool = false
-        let wait_loops: u64 = 0
         loop {
             drain_stderr(mut child, mut stderr_buf)
             let exited = try { child.try_wait()? } catch { _ => Option.None<std.sys.Exit> }
@@ -143,13 +142,7 @@ pub fn run(serve_args: Vec<str>, self_update: bool) needs { sql.Db, http.Client,
                 quick_crash = true
                 break
             }
-            wait_loops = wait_loops + 1
             sleep_ms(1500)
-            if wait_loops > 400 {
-                child.abort()
-                quick_crash = true
-                break
-            }
         }
         let uptime_s = (std.time.wall_ns() - started) / 1_000_000_000
         let tail = tail_of(stderr_buf, 2000)
