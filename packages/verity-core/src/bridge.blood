@@ -680,6 +680,7 @@ pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.
         if depth == 0 { let _ = try verity.core.botapi.clear_reaction(api, chat_id, reply_to ?? 0) }
         return TurnOutcome { helpers: false, exit: Option.None, cancelled: true }
     }
+    if depth == 0 { let _ = try verity.core.botapi.clear_reaction(api, chat_id, reply_to ?? 0) }
     if ctx.first_contact {
         let _ = try { verity.core.store.kv_set("greeted:${bot.name}", "1")?; () } catch { _ => () }
     }
@@ -1134,6 +1135,16 @@ fn poll_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord.C
     std.sync.Shared.release_atomic(move stop)
 }
 
+/// Keep the supervisor heartbeat fresh for the whole process lifetime,
+/// including startup recovery turns that block the main loop.
+fn heartbeat_loop(move stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    while !flag_get(stop) {
+        let _ = verity.core.liveness.beat_serve()
+        std.time.sleep(std.time.millis(1000))
+    }
+    std.sync.Shared.release_atomic(move stop)
+}
+
 /// Owns one bot's persistent ACP session pool and runs the coalesced lane.
 fn worker_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord.CoordState>>, bot: verity.core.store.Bot, owner: Option<i64>, move cancel: std.sync.Shared<std.sync.Atomic<bool>>, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move typing: std.sync.Shared<std.sync.Mutex<Vec<verity.core.typing.Entry>>>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
     let sessions = verity.core.acp.new_sessions()
@@ -1291,6 +1302,10 @@ pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys
             let s = std.sync.Shared.share(stop)
             typing_poll(ty, s)
         }
+        let heartbeat = fork {
+            let s = std.sync.Shared.share(stop)
+            heartbeat_loop(move s)
+        }
         let seen = Set.new<str>()
         // Startup recovery pass per known bot.
         let bots_start = match try verity.core.store.list_bots() { .Ok(b) => b, .Err(_) => Vec.new<verity.core.store.Bot>() }
@@ -1340,6 +1355,7 @@ pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys
             } }
         }
         let _ = std.tasks.Task.join_ok<()>(move typist)
+        let _ = std.tasks.Task.join_ok<()>(move heartbeat)
         std.sync.Shared.release_mutex(move roster)
         std.sync.Shared.release_mutex(move typing)
         std.sync.Shared.release_atomic(move stop)
