@@ -109,6 +109,7 @@ pub fn system_prompt(ctx: TurnContext) -> str {
         s.push("\nYour teammates: ${std.text.join(ctx.peers, ", ")}. They are reachable with the `tell` marker below.\n")
     }
     s.push("\nReply for Telegram Rich Markdown: GFM, tables, and LaTeX formulas are supported. Keep it concise.\n")
+    s.push("The `verity` MCP server also exposes these actions as tools (`verity_remember`, `verity_remind`, `verity_remind_cancel`, `verity_list_reminders`, `verity_list_bots`, `verity_send_message`, `verity_ask`). Prefer the tool calls when they are available; the text markers below remain as a fallback.\n")
     s.push("Machine-control markers must be exactly on their own lines; the bridge strips and acts on them. Available markers:\n")
     s.push("- `:::remember key = value:::` — persist a fact as memory.\n")
     s.push("- `:::remind <when> | <message>:::` — create a one-shot or recurring reminder.\n")

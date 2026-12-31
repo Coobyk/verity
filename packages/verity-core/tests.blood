@@ -2,6 +2,7 @@ namespace verity.core.tests
 
 test "settings registry and config roundtrip" {
     let cfg = verity.core.config.Config {}
+    assert cfg.stream_mode() == verity.core.config.DEFAULT_STREAM_REPLIES
     let changed = cfg.with_set("work_model", Option.Some("agentastic:code-free-high"))
     assert changed.is_some()
     let next = match changed { .Some(c) => c, .None => cfg.clone() }
@@ -78,6 +79,25 @@ test "reminder time parsing" {
             .None => assert false,
         }
         assert verity.core.reminders.parse_when("not a time".clone(), 1_000_000_000).is_none()
+        let bare = verity.core.reminders.parse_when("3m".clone(), 1_000_000_000)
+        match bare {
+            .Some(pair) => {
+                assert pair.0 == 1_000_000_180
+                assert pair.1 is .None
+            }
+            .None => assert false,
+        }
+        let interval = verity.core.reminders.parse_when("every 3m".clone(), 1_000_000_000)
+        match interval {
+            .Some(pair) => {
+                assert pair.0 == 1_000_000_180
+                match pair.1 {
+                    .Some(r) => assert r == "interval:180",
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
     }
 }
 
@@ -107,12 +127,78 @@ test "marker extraction ignores fenced code" {
     assert clean.contains("World")
 }
 
+test "marker extraction survives wrapped and unterminated markers" {
+    let unterminated = ":::remember a40pushstopped = owner said stop pushing the calcite\n/ Galaxy A40 thread (8f6c2eb9-0bed-4c9c-94af-3825be9f2baf) —\nnever send it next steps in the push loop anymore.\n\nGot it — calcite's off the push loop."
+    let (clean, markers) = verity.core.bridge.extract_markers(unterminated)
+    assert clean == "Got it — calcite's off the push loop."
+    assert markers.remember.len() == 1
+    match markers.remember.get_view(0) {
+        .Some(entry) => {
+            assert entry.0 == "a40pushstopped"
+            assert entry.1.contains("never send it next steps")
+        }
+        .None => assert false,
+    }
+    let wrapped = "before\n:::remember key = one\n two:::\nafter"
+    let (clean2, markers2) = verity.core.bridge.extract_markers(wrapped)
+    assert clean2 == "before\nafter"
+    assert markers2.remember.len() == 1
+    match markers2.remember.get_view(0) {
+        .Some(entry) => assert entry.1 == "one two",
+        .None => assert false,
+    }
+    let (clean3, markers3) = verity.core.bridge.extract_markers(":::this is not a marker\nnormal text")
+    assert clean3.contains("normal text")
+    assert markers3.remember.len() == 0
+}
+
 test "reply splitting and chunks" {
     let parts = verity.core.reply.split_bubbles("one\n:::split:::\ntwo\n:::split:::\nthree")
     assert parts.len() == 3
     let chunks = verity.core.reply.split_markdown("line1\nline2\nline3", 10)
     assert chunks.len() >= 2
     for c in chunks { assert c.len() <= 10 }
+}
+
+test "verity mcp handshake and tool discovery" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        verity.core.store.init()?
+        let init = verity.core.mcp_server.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", "scout".clone())
+        match init {
+            .Some(r) => assert r.contains("\"protocolVersion\""),
+            .None => assert false,
+        }
+        let listed = verity.core.mcp_server.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", "".clone())
+        match listed {
+            .Some(r) => {
+                assert r.contains("verity_remember")
+                assert r.contains("verity_remind")
+                assert r.contains("verity_ask")
+            }
+            .None => assert false,
+        }
+        assert verity.core.mcp_server.handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "".clone()).is_none()
+    }
+}
+
+test "verity mcp tools remember and list" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        verity.core.store.init()?
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"verity_remember\",\"arguments\":{\"key\":\"mood\",\"value\":\"calm\"}}}"
+        match verity.core.mcp_server.handle(call, "scout".clone()) {
+            .Some(r) => {
+                assert r.contains("remembered mood")
+                assert r.contains("\"isError\":false")
+            }
+            .None => assert false,
+        }
+        assert verity.core.store.recall("scout".clone())?.len() == 1
+        let bad = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"verity_remember\",\"arguments\":{\"key\":\"only\"}}}"
+        match verity.core.mcp_server.handle(bad, "scout".clone()) {
+            .Some(r) => assert r.contains("\"isError\":true"),
+            .None => assert false,
+        }
+    }
 }
 
 test "webhook secret and parsing" {
@@ -315,7 +401,7 @@ test "reply splitting counts utf16 units and reopens fences" {
 }
 
 test "deathwatch ledger deduplicates reports" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         verity.core.store.init()?
         let bot = verity.core.store.Bot {
             name: "Healthity".clone(),

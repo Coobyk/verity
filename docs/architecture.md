@@ -23,10 +23,12 @@ replaces the desktop clients with a Tailscale-gated web surface.
       bridge.blood           # per-bot lanes, turns, markers, recovery, web chat
       turn_coord.blood       # burst coalescing and quiet-window timing
       mcp.blood              # mcp.json, ACP server JSON, connect links/pages
+      mcp_server.blood       # Verity's own MCP server: JSON-RPC tools + stdio loop
       voice.blood            # ffmpeg conversion + transcription backends
       webhooks.blood         # signed webhook parsing and prompt formatting
       liveness.blood         # heartbeats and restart/asleep flags
       supervisor.blood       # serve child supervision, backoff, crash reports
+      updater.blood          # hourly upstream ping, fast-forward, rebuild, notify
       web.blood              # HTTP/1.1 dashboard and JSON API
       tailscale.blood        # `tailscale serve` lifecycle
       pfp.blood              # deterministic avatar PNG rendering

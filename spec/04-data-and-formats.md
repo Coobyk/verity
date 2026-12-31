@@ -15,7 +15,7 @@
 |---|---|---|
 | work_model | agentastic:code-free-high | no |
 | chat_model | agentastic:code-free-low | no |
-| stream_replies | off (off/draft/rich_draft) | no |
+| stream_replies | rich_draft (off/draft/rich_draft) | no |
 | public_url | "" | no |
 | webhook_secret | "" | yes |
 | voice_cmd | "" | no |
@@ -42,11 +42,15 @@ clears a key when no value is given.
 
 ## Marker grammar
 
-A line is a marker when (outside fenced code blocks) it starts and ends with
-`:::` and has more than 3 colons. Known verbs: `remember`, `tell`, `spawn`,
-`backup`, `clear`, `clearchat`, `reset`, `shutdown`, `restart`, `silent`,
-`remind`, `remind_cancel`, `mcp_link`, `bot_new`, `pfp`. `split` stays in the
-text and is turned into bubble boundaries by the sender.
+A line is a marker when (outside fenced code blocks) it starts with `:::` and
+names a known verb: `remember`, `tell`, `spawn`, `backup`, `clear`,
+`clearchat`, `reset`, `shutdown`, `restart`, `silent`, `remind`,
+`remind_cancel`, `mcp_link`, `bot_new`, `pfp`, `split`. A marker normally
+closes on the same line (`:::remember key = value:::`); wrapped lines are
+joined until the closing `:::`, and a marker that is never closed is collected
+up to the next blank line. Either way the marker is stripped from the visible
+reply. `split` stays in the text and is turned into bubble boundaries by the
+sender.
 
 ## Avatar
 

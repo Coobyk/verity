@@ -45,15 +45,6 @@ fn json_text(line: str) -> Option<str> {
     }
 }
 
-fn find_in_path(name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var("PATH") ?? ""
-    for dir in path.split(":") {
-        let candidate = "${dir}/$name"
-        if std.sys.Fs.exists(candidate) ?? false { return Option.Some(candidate) }
-    }
-    .None
-}
-
 pub fn transcribe(audio_path: str, cfg: VoiceConfig) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !valid_audio(audio_path) { return .None }
     let wav = "/tmp/verity-voice-${std.time.wall_ns()}.wav"
@@ -106,35 +97,15 @@ fn transpire(audio_path: str, cfg: VoiceConfig) -> Option<str> needs { std.sys.P
             .None => return .None,
         }
     }
-    if find_in_path("whisper-cli") is .Some(prog) {
-        let model = cfg.model ?? "${models_dir()}/ggml-base.en.bin"
+    if tinyasr_binary() is .Some(prog) {
         let cmd = std.sys.command(prog)
-        std.sys.arg(mut cmd, "-m")
-        std.sys.arg(mut cmd, model)
-        std.sys.arg(mut cmd, "-f")
         std.sys.arg(mut cmd, audio_path)
-        std.sys.arg(mut cmd, "-nt")
+        std.sys.arg(mut cmd, "--model-dir")
+        std.sys.arg(mut cmd, tinyasr_model_dir())
         match verity.core.exec.capture(cmd) {
-            .Some(c) => return parse_transcript(c.stdout, c.stderr),
-            .None => {}
-        }
-    }
-    let sherpa_prog = match find_in_path("sherpa-onnx-offline") {
-        .Some(p) => Option.Some(p),
-        .None => installed_sherpa_binary(),
-    }
-    if sherpa_prog is .Some(prog) {
-        match installed_model(cfg.model.clone()) {
-            .Some(m) => {
-                let cmd = std.sys.command(prog)
-                std.sys.arg(mut cmd, "--tokens=${m.2}")
-                std.sys.arg(mut cmd, "--encoder=${m.0}")
-                std.sys.arg(mut cmd, "--decoder=${m.1}")
-                std.sys.arg(mut cmd, "--audio=$audio_path")
-                match verity.core.exec.capture(cmd) {
-                    .Some(c) => return parse_transcript(c.stdout, c.stderr),
-                    .None => {}
-                }
+            .Some(c) => {
+                let t = c.stdout.trim()
+                if t.len() > 0 { return Option.Some(owned(t)) }
             }
             .None => {}
         }
@@ -173,156 +144,13 @@ fn parse_transcript(stdout: str, stderr: str) -> Option<str> {    for line in st
     Option.None
 }
 
-// --- Bundled sherpa-onnx installer -----------------------------------------
-//
-// Mirrors the Rust voice module: on linux x86_64 the pinned sherpa-onnx
-// runtime and int8 Whisper model are downloaded once into
-// `~/verity/models/voice` and reused afterwards. whisper-cli / whisper stay
-// as PATH fallbacks.
-
-const SHERPA_URL: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-linux-x64-static.tar.bz2"
-const WHISPER_TINY_URL: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2"
-const WHISPER_BASE_URL: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2"
-
-fn run_args(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
-    verity.core.exec.run_ok(program, args)
+fn tinyasr_model_dir() -> str needs { std.sys.Env } {
+    "${models_dir()}/tinyasr"
 }
 
-fn run2(program: str, a: str, b: str) -> bool needs { std.sys.Process } {
-    let args = Vec.new<str>()
-    args.push(a.clone())
-    args.push(b.clone())
-    run_args(program, args)
-}
-
-fn run3(program: str, a: str, b: str, c: str) -> bool needs { std.sys.Process } {
-    let args = Vec.new<str>()
-    args.push(a.clone())
-    args.push(b.clone())
-    args.push(c.clone())
-    run_args(program, args)
-}
-
-fn run4(program: str, a: str, b: str, c: str, d: str) -> bool needs { std.sys.Process } {
-    let args = Vec.new<str>()
-    args.push(a.clone())
-    args.push(b.clone())
-    args.push(c.clone())
-    args.push(d.clone())
-    run_args(program, args)
-}
-
-fn find_one(tmp: str, name: str) -> Option<str> needs { std.sys.Process } {
-    let script = "find '$tmp' -name '$name' -type f | head -1"
-    match verity.core.exec.capture_cmd("sh", ["-c", script].to_vec()) {
-        .Some(c) => {
-            let p = c.stdout.trim().clone()
-            if p.len() > 0 { Option.Some(p) } else { Option.None }
-        }
-        .None => Option.None,
-    }
-}
-
-fn installed_sherpa_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let p = "${models_dir()}/bin/sherpa-onnx-offline"
+fn tinyasr_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = "${models_dir()}/bin/tinyasr-cli"
     if std.sys.Fs.exists(p.clone()) ?? false { return Option.Some(p) }
     Option.None
-}
-
-fn ensure_sherpa_binary() needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if installed_sherpa_binary() is .Some(_) { return }
-    let root = models_dir()
-    let _ = try { std.sys.Fs.make_dir_all("$root/bin")?; () } catch { _ => () }
-    let tmp = "$root/.install-${std.time.wall_ns()}"
-    let _ = try { std.sys.Fs.make_dir_all(tmp.clone())?; () } catch { _ => () }
-    let archive = "$tmp/runtime.tar.bz2"
-    if !run4("curl", "-fsSL", SHERPA_URL.clone(), "-o", archive.clone()) {
-        let _ = verity.core.exec.run_ok("rm", ["-rf", tmp].to_vec())
-        return
-    }
-    let _ = run3("tar", "-xjf", archive, tmp.clone())
-    match find_one(tmp.clone(), "sherpa-onnx-offline".clone()) {
-        .Some(path) => {
-            let _ = run2("cp", path, "$root/bin/sherpa-onnx-offline")
-            let _ = run2("chmod", "755", "$root/bin/sherpa-onnx-offline")
-        }
-        .None => {}
-    }
-    let _ = verity.core.exec.run_ok("rm", ["-rf", tmp].to_vec())
-}
-
-fn model_dir_and_prefix(name: Option<str>) -> (str, str, str) {
-    let chosen = match name {
-        .Some(n) => std.text.lower(n.trim()),
-        .None => "tiny".clone(),
-    }
-    let is_base = chosen == "base" || chosen == "whisper-base" || chosen == "sherpa-onnx-whisper-base"
-    if is_base {
-        ("sherpa-onnx-whisper-base".clone(), "base".clone(), WHISPER_BASE_URL.clone())
-    } else {
-        ("sherpa-onnx-whisper-tiny".clone(), "tiny".clone(), WHISPER_TINY_URL.clone())
-    }
-}
-
-fn model_files(dir: str, prefix: str) -> (str, str, str) {
-    ("$dir/$prefix-encoder.int8.onnx".clone(), "$dir/$prefix-decoder.int8.onnx".clone(), "$dir/$prefix-tokens.txt".clone())
-}
-
-fn files_complete(files: (str, str, str)) -> bool needs { std.sys.Fs } {
-    (std.sys.Fs.exists(files.0.clone()) ?? false) && (std.sys.Fs.exists(files.1.clone()) ?? false) && (std.sys.Fs.exists(files.2.clone()) ?? false)
-}
-
-/// Ensure the sherpa-onnx Whisper model exists (downloading the pinned int8
-/// model once). `name` may be `tiny`/`base` (default tiny) or a model dir.
-pub fn installed_model(name: Option<str>) -> Option<(str, str, str)> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    match name {
-        .Some(n) => {
-            let t = n.trim()
-            if t.contains("/") {
-                let dir = owned(t)
-                let prefix = match try dir.find("-encoder.int8.onnx") { .Ok(i) => owned(dir[0..i]), .Err(_) => owned(dir) }
-                let files = model_files(dir, prefix)
-                if files_complete(files) {
-                    return Option.Some(files)
-                } else {
-                    return Option.None
-                }
-            }
-        }
-        .None => {}
-    }
-    ensure_sherpa_binary()
-    let root = models_dir()
-    let spec = model_dir_and_prefix(name)
-    let dir = "${root}/${spec.0}"
-    let files = model_files(dir.clone(), spec.1.clone())
-    if files_complete(files) {
-        return Option.Some(files)
-    }
-    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; () } catch { _ => () }
-    let tmp = "$root/.model-${std.time.wall_ns()}"
-    let _ = try { std.sys.Fs.make_dir_all(tmp.clone())?; () } catch { _ => () }
-    let archive = "$tmp/model.tar.bz2"
-    if !run4("curl", "-fsSL", spec.2.clone(), "-o", archive.clone()) {
-        let _ = verity.core.exec.run_ok("rm", ["-rf", tmp].to_vec())
-        return Option.None
-    }
-    let _ = run3("tar", "-xjf", archive, tmp.clone())
-    let names = ["${spec.1}-encoder.int8.onnx", "${spec.1}-decoder.int8.onnx", "${spec.1}-tokens.txt"]
-    for name in names {
-        match find_one(tmp.clone(), name.clone()) {
-            .Some(path) => {
-                let _ = run2("cp", path, "$dir/$name")
-            }
-            .None => {}
-        }
-    }
-    let _ = verity.core.exec.run_ok("rm", ["-rf", tmp].to_vec())
-    let after = model_files(dir, spec.1)
-    if files_complete(after) {
-        Option.Some(after)
-    } else {
-        Option.None
-    }
 }
 

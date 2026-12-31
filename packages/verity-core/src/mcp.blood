@@ -212,8 +212,27 @@ pub fn to_acp_json(servers: Vec<McpServer>) -> Vec<str> {
     out
 }
 
-pub fn acp_servers_for_session() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    to_acp_json(load_servers())
+/// The Verity MCP entry for a bot's own session: `verity mcp --bot <name>`,
+/// so the agent calls `verity_remember` etc. as tools instead of writing
+/// reply markers that could leak into the chat.
+pub fn verity_server_json(bot: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() == 0 { return Option.None }
+    if !(std.sys.Fs.exists(exe.clone()) ?? false) { return Option.None }
+    let args = Vec.new<str>()
+    args.push("mcp".clone())
+    args.push("--bot".clone())
+    args.push(bot.clone())
+    Option.Some("{\"name\": \"verity\", \"command\": ${std.json.encode(exe)}, \"args\": ${std.json.encode(args)}}")
+}
+
+pub fn acp_servers_for_bot(bot: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out = to_acp_json(load_servers())
+    match verity_server_json(bot) {
+        .Some(entry) => out.push(entry),
+        .None => {}
+    }
+    out
 }
 
 pub fn preset(id: str) -> Option<McpPreset> {

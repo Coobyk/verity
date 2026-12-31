@@ -57,9 +57,11 @@ mock server). The CLI's HTTP client permits loopback cleartext for this.
   - `bridge.blood` — polling loop, turn orchestration, markers, recovery, web chat
   - `turn_coord.blood` — per-bot burst coalescing and reply-timing state
   - `mcp.blood` — `mcp.json`, ACP server serialization, connect tokens/pages
+  - `mcp_server.blood` — Verity's own MCP server (tools for remember/remind/send/ask), stdio + `/mcp`
   - `voice.blood` — ffmpeg + custom command/whisper/sherpa-onnx transcription
   - `webhooks.blood` — signed webhook parsing and prompt formatting
   - `liveness.blood`, `supervisor.blood` — heartbeats, restart flags, crash limit
+  - `updater.blood` — hourly upstream check, fast-forward + rebuild + version label
   - `web.blood`, `tailscale.blood` — raw HTTP/1.1 server, dashboard/API, Tailscale
   - `pfp.blood` — BallsMaker avatar geometry + rasterizer + PNG encoder
   - `aes.blood` — AES-256 block cipher, IGE mode, DH key derivation (MTProto foundation)
@@ -88,6 +90,7 @@ verity backup
 verity serve                 # bridge loop
 verity supervise [--self-update]
 verity web [--bind ADDR] [--no-tailscale]
+verity mcp [--bot NAME]      # serve the Verity MCP server over stdio
 verity death-watch           # DM new death reports to the owner
 verity getsetupkey           # print a vsk1. key that restores this install
 verity --setupkey KEY        # restore an install from a vsk1. key
@@ -117,8 +120,10 @@ The dashboard has three tabs:
 
 API routes: `GET /api/health`, `GET /api/status`, `GET /api/bots`,
 `GET|POST /api/settings`, `POST /api/chat`, `GET /api/history`,
-`GET|POST /api/reminders`, `GET|POST /connect` (MCP connect flow), and
-`POST /api/webhook[/:bot]` (verified with `x-webhook-secret`).
+`GET|POST /api/reminders`, `GET|POST /connect` (MCP connect flow),
+`POST /mcp` (Verity MCP over streamable HTTP; pass `?bot=<name>` for tools
+that need a bound bot), and `POST /api/webhook[/:bot]` (verified with
+`x-webhook-secret`).
 
 ## Behaviour notes and current gaps
 
@@ -134,9 +139,9 @@ API routes: `GET /api/health`, `GET /api/status`, `GET /api/bots`,
   the new user message, model/reasoning switches go through
   `session/set_config_option`, and a failed or timed-out turn poisons the
   session so the next turn reconnects with full context.
-- Native draft streaming is wired for `stream_replies = draft | rich_draft`
-  (`sendMessageDraft` / `sendRichMessageDraft`, throttled previews, silent
-  fallback to a normal reply on failure).
+- Native draft streaming is on by default (`stream_replies = rich_draft`;
+  `off | draft | rich_draft` via `sendMessageDraft` / `sendRichMessageDraft`,
+  throttled previews, silent fallback to a normal reply on failure).
 - Dynamic reply timing mirrors the Rust coordinator in `turn_coord.blood`: each
   bot runs its own lane (a poller and a worker sharing one coordinator), the
   first message starts immediately, a message arriving while a reply is still
@@ -153,6 +158,10 @@ API routes: `GET /api/health`, `GET /api/status`, `GET /api/bots`,
   Rust installer.
 - Slow turns (12s+) post one `⏳ working…` progress message, edit it every 20s
   with the elapsed count, and delete it when the reply lands.
+- Hourly self-update: every 3600s the bridge pings its git upstream, fast-
+  forwards and rebuilds the binary in place when it is behind, DMs the owner
+  `Verity updated to <version>` (tag, or short sha when untagged), and asks
+  the supervisor to recycle `serve` into the new build.
 - `aes.blood` (AES-256 + IGE) and `mtproto*.blood` (DH handshake, MTProto 2.0
   message layer, TL auth/messages codec, session + RPC client).
 - `verity death-watch` watches `~/verity/deaths` and DMs each new Markdown

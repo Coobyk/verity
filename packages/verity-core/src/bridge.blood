@@ -112,109 +112,153 @@ fn trim_leading_colons(s: str) -> str {
     owned(s[i..s.len()])
 }
 
+fn marker_verb(inner: str) -> str {
+    for idx in 0..inner.len() {
+        let b = inner.byte(idx)
+        if b == 32 || b == 58 { return owned(inner[0..idx]) }
+    }
+    owned(inner)
+}
+
+fn known_marker_verb(verb: str) -> bool {
+    match verb {
+        "remember" | "tell" | "spawn" | "backup" | "clear" | "clearchat" | "reset" | "shutdown" | "restart" | "silent" | "remind" | "remind_cancel" | "mcp_link" | "pfp" | "bot_new" | "split" => true,
+        _ => false,
+    }
+}
+
 pub fn extract_markers(reply: str) -> (str, Markers) {
+    let lines = Vec.new<str>()
+    for line in reply.lines() { lines.push(owned(line)) }
     let kept = Vec.new<str>()
     let markers = empty_markers()
     let fence: Option<(str, u64)> = .None
-    for line in reply.lines() {
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = owned(lines.get_view(i) ?? "")
         if fence is .Some(f) {
             if fence_closes(line, f.0, f.1) { fence = .None }
-            kept.push(owned(line))
+            kept.push(line)
+            i = i + 1
             continue
         }
         let open = fence_open(line)
         if open is .Some(f) {
             fence = Option.Some(f)
-            kept.push(owned(line))
+            kept.push(line)
+            i = i + 1
             continue
         }
         let t = line.trim()
-        if t.starts_with(":::") && t.ends_with(":::") && t.len() > 6 {
-            let inner = t[3..t.len() - 3].trim()
-            if std.text.lower(inner) == "split" {
-                kept.push(owned(line))
+        if t.starts_with(":::") {
+            // Agents sometimes wrap a long marker across lines or forget the
+            // closing `:::` — gather the wrapped lines so the marker never
+            // leaks into the visible reply.
+            let closed_start = t.len() > 6 && t.ends_with(":::")
+            let head_inner = if t.len() > 3 { t[3..t.len()].trim() } else { "" }
+            let head_verb = marker_verb(head_inner)
+            if closed_start || known_marker_verb(head_verb) {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(t)
+                let j: u64 = i + 1
+                let mut_closed = closed_start
+                while !mut_closed && j < lines.len() {
+                    let next = (lines.get_view(j) ?? "").trim()
+                    if next.len() == 0 { break }
+                    buf.push_str(" ")
+                    buf.push_str(next)
+                    j = j + 1
+                    if next.ends_with(":::") { mut_closed = true }
+                }
+                let full = buf.to_str() ?? ""
+                let inner = if full.len() > 6 && full.ends_with(":::") {
+                    full[3..full.len() - 3].trim()
+                } else {
+                    full[3..full.len()].trim()
+                }
+                i = j
+                if std.text.lower(inner) == "split" {
+                    kept.push(":::split:::".clone())
+                    continue
+                }
+                let verb = marker_verb(inner)
+                let rest = if verb.len() < inner.len() {
+                    trim_leading_colons(inner[verb.len() + 1..inner.len()])
+                } else {
+                    owned("")
+                }
+                let rest_trim = rest.trim()
+                match verb {
+                    "remember" => {
+                        let eq = try { rest_trim.find("=")? } catch { _ => rest_trim.len() }
+                        if eq < rest_trim.len() {
+                            let k = owned(rest_trim[0..eq].trim())
+                            let v = owned(rest_trim[eq + 1..rest_trim.len()].trim())
+                            if k.len() > 0 && v.len() > 0 { markers.remember.push((k, v)) }
+                        }
+                    }
+                    "tell" => {
+                        let colon = try { rest_trim.find(":")? } catch { _ => rest_trim.len() }
+                        if colon < rest_trim.len() {
+                            let n = owned(rest_trim[0..colon].trim())
+                            let m = owned(rest_trim[colon + 1..rest_trim.len()].trim())
+                            if n.len() > 0 && m.len() > 0 { markers.tell.push((n, m)) }
+                        }
+                    }
+                    "spawn" => {
+                        let colon = try { rest_trim.find(":")? } catch { _ => rest_trim.len() }
+                        if colon < rest_trim.len() {
+                            let n = owned(rest_trim[0..colon].trim())
+                            let m = owned(rest_trim[colon + 1..rest_trim.len()].trim())
+                            if n.len() > 0 && m.len() > 0 { markers.spawn.push((n, m)) }
+                        }
+                    }
+                    "backup" => markers.backup = true,
+                    "clear" | "clearchat" | "reset" => markers.cmds.push(owned(verb)),
+                    "shutdown" => markers.exit = Option.Some("shutdown".clone()),
+                    "restart" => markers.exit = Option.Some("restart".clone()),
+                    "silent" => markers.silent = true,
+                    "remind" => {
+                        let bar = try { rest_trim.find("|")? } catch { _ => rest_trim.len() }
+                        if bar < rest_trim.len() {
+                            let when = owned(rest_trim[0..bar].trim())
+                            let msg = owned(rest_trim[bar + 1..rest_trim.len()].trim())
+                            if when.len() > 0 && msg.len() > 0 { markers.remind.push((when, msg)) }
+                        }
+                    }
+                    "remind_cancel" => {
+                        if verity.core.timeutil.parse_num(rest_trim) is .Some(id) { markers.remind_cancel.push(id) }
+                    }
+                    "mcp_link" => {
+                        if rest_trim.len() > 0 { markers.mcp_link.push(Option.Some(owned(rest_trim))) }
+                        else { markers.mcp_link.push(Option.None) }
+                    }
+                    "pfp" => {
+                        match verity.core.timeutil.parse_num(rest_trim) {
+                            .Some(seed) => { markers.pfp = Option.Some(seed.to_u64()) }
+                            .None => { markers.pfp = Option.Some(0) }
+                        }
+                    }
+                    "bot_new" => {
+                        let parts = rest_trim.split("|")
+                        if parts.len() >= 3 {
+                            let n = owned(parts.get_view(0) ?? "")
+                            let t = owned(parts.get_view(1) ?? "")
+                            let ins = owned(parts.get_view(2) ?? "")
+                            let prov: Option<str> = if parts.len() >= 4 {
+                                let p = parts.get_view(3) ?? ""
+                                if p.trim().len() > 0 { Option.Some(owned(p.trim())) } else { Option.None }
+                            } else { Option.None }
+                            markers.bot_new.push((owned(n.trim()), owned(t.trim()), owned(ins.trim()), prov))
+                        }
+                    }
+                    _ => {}
+                }
                 continue
             }
-            let verb = owned(inner)
-            let rest = owned("")
-            for idx in 0..inner.len() {
-                let b = inner.byte(idx)
-                if b == 32 || b == 58 {
-                    verb = owned(inner[0..idx])
-                    rest = trim_leading_colons(inner[idx + 1..inner.len()])
-                    break
-                }
-            }
-            let rest_trim = rest.trim()
-            match verb {
-                "remember" => {
-                    let eq = try { rest_trim.find("=")? } catch { _ => rest_trim.len() }
-                    if eq < rest_trim.len() {
-                        let k = owned(rest_trim[0..eq].trim())
-                        let v = owned(rest_trim[eq + 1..rest_trim.len()].trim())
-                        if k.len() > 0 && v.len() > 0 { markers.remember.push((k, v)) }
-                    }
-                }
-                "tell" => {
-                    let colon = try { rest_trim.find(":")? } catch { _ => rest_trim.len() }
-                    if colon < rest_trim.len() {
-                        let n = owned(rest_trim[0..colon].trim())
-                        let m = owned(rest_trim[colon + 1..rest_trim.len()].trim())
-                        if n.len() > 0 && m.len() > 0 { markers.tell.push((n, m)) }
-                    }
-                }
-                "spawn" => {
-                    let colon = try { rest_trim.find(":")? } catch { _ => rest_trim.len() }
-                    if colon < rest_trim.len() {
-                        let n = owned(rest_trim[0..colon].trim())
-                        let m = owned(rest_trim[colon + 1..rest_trim.len()].trim())
-                        if n.len() > 0 && m.len() > 0 { markers.spawn.push((n, m)) }
-                    }
-                }
-                "backup" => markers.backup = true,
-                "clear" | "clearchat" | "reset" => markers.cmds.push(owned(verb)),
-                "shutdown" => markers.exit = Option.Some("shutdown".clone()),
-                "restart" => markers.exit = Option.Some("restart".clone()),
-                "silent" => markers.silent = true,
-                "remind" => {
-                    let bar = try { rest_trim.find("|")? } catch { _ => rest_trim.len() }
-                    if bar < rest_trim.len() {
-                        let when = owned(rest_trim[0..bar].trim())
-                        let msg = owned(rest_trim[bar + 1..rest_trim.len()].trim())
-                        if when.len() > 0 && msg.len() > 0 { markers.remind.push((when, msg)) }
-                    }
-                }
-                "remind_cancel" => {
-                    if verity.core.timeutil.parse_num(rest_trim) is .Some(id) { markers.remind_cancel.push(id) }
-                }
-                "mcp_link" => {
-                    if rest_trim.len() > 0 { markers.mcp_link.push(Option.Some(owned(rest_trim))) }
-                    else { markers.mcp_link.push(Option.None) }
-                }
-                "pfp" => {
-                    match verity.core.timeutil.parse_num(rest_trim) {
-                        .Some(seed) => { markers.pfp = Option.Some(seed.to_u64()) }
-                        .None => { markers.pfp = Option.Some(0) }
-                    }
-                }
-                "bot_new" => {
-                    let parts = rest_trim.split("|")
-                    if parts.len() >= 3 {
-                        let n = owned(parts.get_view(0) ?? "")
-                        let t = owned(parts.get_view(1) ?? "")
-                        let ins = owned(parts.get_view(2) ?? "")
-                        let prov: Option<str> = if parts.len() >= 4 {
-                            let p = parts.get_view(3) ?? ""
-                            if p.trim().len() > 0 { Option.Some(owned(p.trim())) } else { Option.None }
-                        } else { Option.None }
-                        markers.bot_new.push((owned(n.trim()), owned(t.trim()), owned(ins.trim()), prov))
-                    }
-                }
-                _ => {}
-            }
-            continue
         }
-        kept.push(owned(line))
+        kept.push(line)
+        i = i + 1
     }
     (std.text.join(kept, "\n").trim().clone(), markers)
 }
@@ -541,7 +585,7 @@ fn build_context(bot: verity.core.store.Bot, text: str, cfg: verity.core.config.
         first_contact,
         cwd: bot_dir,
         model: turn_model(cfg, bot.model, text),
-        mcp_servers: verity.core.mcp.acp_servers_for_session(),
+        mcp_servers: verity.core.mcp.acp_servers_for_bot(bot.name.clone()),
         history_summary: if summary.trim().len() > 0 { Option.Some(summary) } else { Option.None },
         repo_dir: verity.core.config.home(),
         stream_mode: owned(cfg.stream_mode()),
@@ -718,7 +762,7 @@ pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.
             first_contact: false,
             cwd: verity.core.config.bot_dir(bot.name.clone()),
             model: Option.Some(cfg.work_model()),
-            mcp_servers: verity.core.mcp.acp_servers_for_session(),
+            mcp_servers: verity.core.mcp.acp_servers_for_bot(bot.name.clone()),
             history_summary: Option.None,
             repo_dir: verity.core.config.home(),
         }
@@ -994,20 +1038,8 @@ pub fn handle_update(mut sessions: verity.core.acp.Sessions, cfg: verity.core.co
 
 // --- Reminder firing ----------------------------------------------------
 
-fn fire_due_reminders(cfg: verity.core.config.Config) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let due = verity.core.reminders.take_due(now_secs())
-    for r in due {
-        match try verity.core.store.get_bot(r.bot.clone()) {
-            .Ok(.Some(bot)) => {
-                let api = verity.core.botapi.api_for(bot.token.clone())
-                let text = "⏰ reminder: ${r.text}"
-                let _ = try verity.core.botapi.send_message(api, r.chat_id, text, Option.None)
-            }
-            _ => {}
-        }
-    }
-    let _ = cfg
-}
+// Due reminders are pulled into the bot's own lane in `worker_loop`, so they
+// run in the bot's persistent ACP session and can be answered silently.
 
 // --- Crash recovery -----------------------------------------------------
 
@@ -1145,11 +1177,55 @@ fn heartbeat_loop(move stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std
     std.sync.Shared.release_atomic(move stop)
 }
 
+fn notify_owner(text: str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs } {
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id ?? 0
+    if owner == 0 { return }
+    let bot = try verity.core.store.primary_bot()
+    if bot is .Ok(.Some(b)) {
+        let api = verity.core.botapi.api_for(b.token.clone())
+        let _ = try verity.core.botapi.send_message(api, owner, text, Option.None)
+    }
+}
+
+/// Hourly upstream check: fast-forward + rebuild when origin moved, then
+/// notify the owner and let the supervisor recycle `serve` into the new build.
+fn update_loop(move stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let waited: i64 = 0
+    while !flag_get(stop) {
+        std.time.sleep(std.time.seconds(10))
+        waited = waited + 10
+        if waited < verity.core.updater.CHECK_INTERVAL_SECS { continue }
+        waited = 0
+        let repo = verity.core.config.home()
+        let bin_path = std.sys.Process.self_path() ?? ""
+        match verity.core.updater.update_once(repo, bin_path) {
+            .Some(version) => {
+                let text = "Verity updated to $version"
+                log(text.clone())
+                notify_owner(text)
+                verity.core.liveness.request_restart()
+            }
+            .None => {}
+        }
+    }
+    std.sync.Shared.release_atomic(move stop)
+}
+
 /// Owns one bot's persistent ACP session pool and runs the coalesced lane.
 fn worker_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord.CoordState>>, bot: verity.core.store.Bot, owner: Option<i64>, move cancel: std.sync.Shared<std.sync.Atomic<bool>>, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move typing: std.sync.Shared<std.sync.Mutex<Vec<verity.core.typing.Entry>>>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
     let sessions = verity.core.acp.new_sessions()
     while !flag_get(stop) {
         if !bot_present(bot.name.clone()) { break }
+        let due = verity.core.reminders.take_due_for(bot.name.clone(), now_secs())
+        if due.len() > 0 {
+            std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, ()>(coord, |mut st: verity.core.turn_coord.CoordState| {
+                for r in due {
+                    let prompt = "[Reminder due (#${r.id}): ${r.text}]\nText the owner naturally about this reminder (or run any requested task, delegating real work to the work-model subagents)."
+                    verity.core.turn_coord.push(mut st, verity.core.turn_coord.PendingMsg { message_id: 0, chat_id: r.chat_id, text: prompt }, now_ms())
+                }
+            })
+        }
         let now = now_ms()
         let peer_id = verity.core.bridge.token_bot_id(bot.token.clone())
         let owner_typing = std.sync.Shared.with_mutex<Vec<verity.core.typing.Entry>, bool>(typing, |mut v: Vec<verity.core.typing.Entry>| -> bool {
@@ -1306,6 +1382,10 @@ pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys
             let s = std.sync.Shared.share(stop)
             heartbeat_loop(move s)
         }
+        let updater = fork {
+            let s = std.sync.Shared.share(stop)
+            update_loop(move s)
+        }
         let seen = Set.new<str>()
         // Startup recovery pass per known bot.
         let bots_start = match try verity.core.store.list_bots() { .Ok(b) => b, .Err(_) => Vec.new<verity.core.store.Bot>() }
@@ -1318,8 +1398,6 @@ pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys
         scope {
             while !flag_get(stop) {
                 let _ = verity.core.liveness.beat_serve()
-                let cfg_now = verity.core.config.Config.load()
-                fire_due_reminders(cfg_now)
                 let bots = match try verity.core.store.list_bots() { .Ok(b) => b, .Err(_) => Vec.new<verity.core.store.Bot>() }
                 // Forget removed bots so re-registering one spawns a fresh lane.
                 let stale = Vec.new<str>()
@@ -1356,6 +1434,7 @@ pub fn serve() needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys
         }
         let _ = std.tasks.Task.join_ok<()>(move typist)
         let _ = std.tasks.Task.join_ok<()>(move heartbeat)
+        let _ = std.tasks.Task.join_ok<()>(move updater)
         std.sync.Shared.release_mutex(move roster)
         std.sync.Shared.release_mutex(move typing)
         std.sync.Shared.release_atomic(move stop)

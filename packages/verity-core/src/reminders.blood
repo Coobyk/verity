@@ -120,6 +120,33 @@ pub fn take_due(now_secs: i64) -> Vec<Reminder> needs { sql.Db, std.sys.Process 
     out
 }
 
+pub fn take_due_for(bot: str, now_secs: i64) -> Vec<Reminder> needs { sql.Db, std.sys.Process } {
+    let queried = try sql.query_as<ReminderRow>(
+        "SELECT id, bot, chat_id, text, fire_at, recur AS recurrence, created_at, active
+         FROM reminders WHERE active = 1 AND bot = ? AND fire_at <= ? ORDER BY fire_at ASC, id ASC",
+        [sql.text(bot), sql.int(now_secs)],
+    )
+    let due = match queried {
+        .Ok(rows) => rows,
+        .Err(_) => return Vec.new<Reminder>(),
+    }
+    let out = Vec.new<Reminder>()
+    for row in move due {
+        let rec = row.recurrence.clone()
+        match rec {
+            .Some(r) => {
+                let next = advance_recurrence(r, row.fire_at, now_secs)
+                let _ = try { sql.exec("UPDATE reminders SET fire_at = ? WHERE id = ?", [sql.int(next), sql.int(row.id)])?; () } catch { _ => () }
+            }
+            .None => {
+                let _ = try { sql.exec("UPDATE reminders SET active = 0 WHERE id = ?", [sql.int(row.id)])?; () } catch { _ => () }
+            }
+        }
+        out.push(row_to_reminder(move row))
+    }
+    out
+}
+
 pub fn format_reminder(r: Reminder) -> str needs { std.sys.Process } {
     let when = verity.core.timeutil.format_epoch_local(r.fire_at)
     match r.recurrence {
@@ -199,6 +226,12 @@ fn parse_recurrence(spec: str, now: i64) -> Option<(i64, str)> needs { std.sys.P
     if s == "hourly" || s == "every hour" {
         let next = ((now / 3600) + 1) * 3600
         return Option.Some((next, "hourly"))
+    }
+    if s.starts_with("every ") {
+        let maybe_secs = parse_duration(s[6..].trim())
+        if maybe_secs is .Some(secs) {
+            return Option.Some((now + secs, "interval:$secs"))
+        }
     }
     let rest = if s.starts_with("every day at ") { s[13..].trim() }
         else if s.starts_with("daily at ") { s[9..].trim() }
@@ -282,6 +315,9 @@ pub fn parse_when(spec: str, now: i64) -> Option<(i64, Option<str>)> needs { std
         return Option.Some((now + secs, Option.None))
     }
     let body = if normalized.starts_with("at ") { normalized[3..].trim() } else { normalized.trim() }
+    if parse_duration(body.clone()) is .Some(secs) {
+        return Option.Some((now + secs, Option.None))
+    }
     if body.starts_with("today ") {
         let clock = parse_clock(body[6..]) ?? return .None
         let c = now_civil(now)
@@ -327,6 +363,15 @@ fn advance_recurrence(rec: str, fire_at: i64, now: i64) -> i64 {
     }
     let parts = rec.split(":")
     let kind = parts.get_view(0) ?? ""
+    if kind == "interval" {
+        let secs = verity.core.timeutil.parse_num(parts.get_view(1) ?? "0") ?? 0
+        if secs > 0 {
+            let next = fire_at + secs
+            if next > now { return next }
+            let steps = ((now - next) / secs) + 1
+            return next + steps * secs
+        }
+    }
     if kind == "daily" {
         let h = verity.core.timeutil.parse_num(parts.get_view(1) ?? "9") ?? 9
         let m = verity.core.timeutil.parse_num(parts.get_view(2) ?? "0") ?? 0

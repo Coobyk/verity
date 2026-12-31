@@ -54,6 +54,7 @@ fn usage() needs { std.sys.Stdio } {
     out("  serve [--echo] [--no-context]          run the bridge\n")
     out("  supervise [--self-update]              run serve under the supervisor\n")
     out("  web [--bind ADDR] [--no-tailscale]     browser surface via tailscale serve\n")
+    out("  mcp [--bot NAME]                       serve the Verity MCP server over stdio\n")
     out("  death-watch                            DM new death reports to the owner\n")
     out("  getsetupkey                            print a vsk1. key that restores this install\n")
     out("  status                                 print roster and bridge state\n")
@@ -602,6 +603,12 @@ pub fn main() fails { std.sys.IoError, sql.Error } {
                 let bind = arg_flag(rest.clone(), "--bind") ?? cfg.web_bind()
                 let ts = !has_flag(rest, "--no-tailscale") && cfg.tailscale()
                 let _ = try { verity.core.web.serve(bind, ts)? } catch { _ => () }
+            }
+        } else if cmd == "mcp" {
+            provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {
+                let _ = try verity.core.store.init()
+                let bot = arg_flag(rest, "--bot") ?? ""
+                verity.core.mcp_server.serve_stdio(bot)
             }
         } else if cmd == "death-watch" {
             provide { sql.sqlite.Open(db, sql.sqlite.OpenOptions {}) } {

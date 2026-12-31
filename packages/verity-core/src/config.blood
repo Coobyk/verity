@@ -2,7 +2,7 @@ namespace verity.core.config
 
 pub const DEFAULT_WORK_MODEL: str = "agentastic:code-free-high"
 pub const DEFAULT_CHAT_MODEL: str = "agentastic:code-free-low"
-pub const DEFAULT_STREAM_REPLIES: str = "off"
+pub const DEFAULT_STREAM_REPLIES: str = "rich_draft"
 pub const DEFAULT_WEB_BIND: str = "127.0.0.1:7743"
 
 @derive(std.Json, std.Eq)
@@ -213,7 +213,7 @@ pub fn Config.stream_mode(cfg: Config) -> str {
             let t = v.trim()
             if t == "draft" { "draft" } else if t == "rich_draft" { "rich_draft" } else { "off" }
         }
-        .None => "off",
+        .None => DEFAULT_STREAM_REPLIES,
     }
 }
 

@@ -1,0 +1,131 @@
+namespace verity.core.updater
+
+// Hourly upstream check. `update_once` pings the checkout's upstream branch,
+// fast-forwards when it has moved, rebuilds the CLI binary in place and
+// returns the new version label (git tag, or the short sha when untagged).
+
+pub const CHECK_INTERVAL_SECS: i64 = 3600
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[updater] $msg")
+}
+
+fn git(repo: str, args: Vec<str>) -> Option<verity.core.exec.Captured> needs { std.sys.Process } {
+    let full = Vec.new<str>()
+    full.push("-C".clone())
+    full.push(repo.clone())
+    for a in args {
+        full.push(a.clone())
+    }
+    verity.core.exec.capture_cmd("git", full)
+}
+
+fn first_line(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() > 0 { return owned(t) }
+    }
+    owned("")
+}
+
+fn upstream(repo: str) -> str needs { std.sys.Process } {
+    match git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"].to_vec()) {
+        .Some(c) => if c.ok { first_line(c.stdout) } else { owned("") },
+        .None => owned(""),
+    }
+}
+
+fn behind_count(repo: str, up: str) -> u64 needs { std.sys.Process } {
+    match git(repo, ["rev-list", "--count", "HEAD..$up"].to_vec()) {
+        .Some(c) => {
+            if !c.ok { return 0 }
+            verity.core.timeutil.parse_num(first_line(c.stdout)).map { move n => n.to_u64() } ?? 0
+        }
+        .None => 0,
+    }
+}
+
+pub fn version_label(repo: str) -> str needs { std.sys.Process } {
+    match git(repo, ["describe", "--tags", "--always"].to_vec()) {
+        .Some(c) => if c.ok { first_line(c.stdout) } else { owned("") },
+        .None => owned(""),
+    }
+}
+
+fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("VERITY_BLOOD_BIN") {
+        .Some(v) => owned(v),
+        .None => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let candidate = "$home/.blood/bin/blood"
+            if std.sys.Fs.exists(candidate.clone()) ?? false { candidate } else { owned("blood") }
+        }
+    }
+}
+
+/// Rebuild the CLI binary in place. `bin_path` is the running executable; when
+/// empty, `build/verity` in the repo is built. The new binary is written next
+/// to the old one and renamed over it so the running process keeps its inode.
+pub fn rebuild(repo: str, bin_path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out = if bin_path.len() > 0 { "${bin_path}.new" } else { "${repo}/build/verity" }
+    let cmd = std.sys.command(blood_bin())
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "verity.cli.main")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out.clone())
+    std.sys.in_dir(mut cmd, repo.clone())
+    match verity.core.exec.capture(cmd) {
+        .Some(c) => {
+            if !c.ok {
+                log("rebuild failed: ${first_line(c.stderr)}")
+                return false
+            }
+        }
+        .None => {
+            log("could not start the blood compiler")
+            return false
+        }
+    }
+    if bin_path.len() > 0 {
+        if !verity.core.exec.run_ok("mv", ["-f", out.clone(), bin_path.clone()].to_vec()) {
+            log("could not replace $bin_path")
+            return false
+        }
+    }
+    true
+}
+
+/// Ping the upstream project; fast-forward and rebuild when it has moved.
+/// Returns the new version label on success, `None` when already current.
+pub fn update_once(repo: str, bin_path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let up = upstream(repo)
+    if up.len() == 0 { return Option.None }
+    let fetched = match git(repo, ["fetch", "--quiet", "--prune", "origin"].to_vec()) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+    if !fetched {
+        log("fetch failed")
+        return Option.None
+    }
+    let behind = behind_count(repo, up.clone())
+    if behind == 0 { return Option.None }
+    let merged = match git(repo, ["merge", "--ff-only", up.clone()].to_vec()) {
+        .Some(c) => c.ok,
+        .None => false,
+    }
+    if !merged {
+        log("fast-forward to $up failed")
+        return Option.None
+    }
+    if !rebuild(repo, bin_path) { return Option.None }
+    let label = version_label(repo)
+    if label.len() == 0 { return Option.Some("latest".clone()) }
+    Option.Some(label)
+}

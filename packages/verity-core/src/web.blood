@@ -237,6 +237,7 @@ pub fn dashboard() -> str {
 
 fn reason(status: u16) -> str {
     if status == 200 { "OK" }
+    else if status == 202 { "Accepted" }
     else if status == 400 { "Bad Request" }
     else if status == 401 { "Unauthorized" }
     else if status == 404 { "Not Found" }
@@ -327,6 +328,16 @@ fn route(method: str, path: str, query: str, body: str, webhook_secret: str) -> 
             return html_tuple(200, "<!doctype html><body style=\"font-family:system-ui;background:#111;color:#eee;padding:2rem\"><h1>Connected</h1><p>The MCP server is saved. You can close this page.</p></body>".clone())
         }
         return html_tuple(500, "<h1>Failed to save server</h1>".clone())
+    }
+    if path == "/mcp" {
+        if method == "POST" {
+            let bot_default = query_param(query, "bot") ?? ""
+            match verity.core.mcp_server.handle(body, bot_default) {
+                .Some(resp) => return json_tuple(200, resp),
+                .None => return (202, "application/json; charset=utf-8".clone(), "".clone()),
+            }
+        }
+        return json_tuple(405, "{\"ok\": false, \"error\": \"method not allowed\"}".clone())
     }
     if method == "POST" && (path == "/api/webhook" || path.starts_with("/api/webhook/")) {
         let expected = match cfg.webhook_secret { .Some(s) => s, .None => cfg.api_token ?? "" }

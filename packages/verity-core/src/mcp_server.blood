@@ -1,0 +1,261 @@
+namespace verity.core.mcp_server
+
+// Verity's own MCP server. It exposes the same machine-control actions as the
+// `:::` reply markers, but as MCP tools: the model calls them out of band and
+// nothing can leak into the visible reply. `verity mcp` serves it over stdio
+// for a bot's ACP session; the web surface mounts the same handler at `/mcp`
+// so other agents can talk to a Verity.
+
+const PROTOCOL_VERSION: str = "2024-11-05"
+
+fn owned(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+fn json_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => Option.None }
+}
+
+fn str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    match field(c, key) {
+        .Some(v) => match try v.as_str() {
+            .Ok(s) => Option.Some(owned(s)),
+            .Err(_) => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn str_arg(args: std.json.Cursor, key: str) -> str {
+    str_field(args, key) ?? ""
+}
+
+fn target_arg(args: std.json.Cursor, bound: str) -> str {
+    let named = str_arg(args, "bot")
+    if named.trim().len() > 0 { owned(named.trim()) } else { owned(bound) }
+}
+
+fn id_json(c: std.json.Cursor) -> Option<str> {
+    match field(c, "id") {
+        .Some(f) => {
+            match try { f.as_i64()? } {
+                .Ok(n) => Option.Some("$n"),
+                .Err(_) => match try { f.as_str()? } {
+                    .Ok(s) => Option.Some(json_escape(s)),
+                    .Err(_) => Option.Some("null".clone()),
+                },
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+fn ok_response(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+fn error_response(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_escape(message)}}}"
+}
+
+fn tool_result(ok: bool, text: str) -> str {
+    let flag = if ok { "false" } else { "true" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_escape(text)}}],\"isError\":$flag}"
+}
+
+const TOOLS_JSON: str = r#"{"tools":[
+{"name":"verity_remember","description":"Persist a durable fact in this Verity's memory (same as the :::remember marker).","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"bot":{"type":"string","description":"Bot whose memory to write; defaults to the bound bot."}},"required":["key","value"]}},
+{"name":"verity_remind","description":"Create a one-shot or recurring reminder for the owner (same as the :::remind marker).","inputSchema":{"type":"object","properties":{"when":{"type":"string","description":"Natural time, e.g. in 20m, tomorrow 09:00, every day at 09:30, every 3m."},"text":{"type":"string"},"bot":{"type":"string"}},"required":["when","text"]}},
+{"name":"verity_remind_cancel","description":"Cancel an active reminder by id.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"bot":{"type":"string"}},"required":["id"]}},
+{"name":"verity_list_reminders","description":"List the active reminders for a Verity.","inputSchema":{"type":"object","properties":{"bot":{"type":"string"}}}},
+{"name":"verity_list_bots","description":"List the Verity bots registered on this machine.","inputSchema":{"type":"object","properties":{}}},
+{"name":"verity_send_message","description":"Send a Telegram DM to the owner through a Verity bot (same as a bot's own reply, without a turn).","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"bot":{"type":"string","description":"Bot to send as; defaults to the bound bot."}},"required":["text"]}},
+{"name":"verity_ask","description":"Send a prompt to a Verity bot and return its reply (lets other agents talk to your Veritys).","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"bot":{"type":"string","description":"Which Verity to ask; defaults to the primary bot."}},"required":["text"]}}
+]}"#
+
+fn initialize_result() -> str {
+    "{\"protocolVersion\":\"$PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"verity\",\"version\":\"0.1.0\"}}"
+}
+
+fn remember(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db } {
+    let key = str_arg(args, "key")
+    let value = str_arg(args, "value")
+    if key.len() == 0 || value.len() == 0 { return (false, "key and value are required".clone()) }
+    let target = target_arg(args, bound)
+    let stored = try { verity.core.store.remember(target, key.clone(), value.clone())?; true } catch { _ => false }
+    if stored { (true, "remembered $key") } else { (false, "could not store memory".clone()) }
+}
+
+fn remind(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let when_spec = str_arg(args, "when")
+    let text = str_arg(args, "text")
+    if when_spec.len() == 0 || text.len() == 0 { return (false, "when and text are required".clone()) }
+    let target = target_arg(args, bound)
+    let cfg = verity.core.config.Config.load()
+    let chat_id = cfg.owner_id ?? 0
+    match verity.core.reminders.add(target, chat_id, when_spec.clone(), text.clone(), verity.core.store.now_secs()) {
+        .Some(r) => (true, "reminder set — ${verity.core.reminders.format_reminder(r)}"),
+        .None => (false, "could not parse the time: $when_spec"),
+    }
+}
+
+fn remind_cancel(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db } {
+    let id_text = str_arg(args, "id")
+    let id = match verity.core.timeutil.parse_num(id_text.clone()) {
+        .Some(n) => n,
+        .None => return (false, "id must be a number".clone()),
+    }
+    let target = target_arg(args, bound)
+    let cancelled = try { verity.core.reminders.cancel(target, id)? } catch { _ => false }
+    if cancelled { (true, "reminder #$id cancelled") } else { (false, "couldn't find active reminder #$id".clone()) }
+}
+
+fn list_reminders(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, std.sys.Process } {
+    let target = target_arg(args, bound)
+    let rows = match try verity.core.reminders.list(target) {
+        .Ok(rs) => rs,
+        .Err(_) => return (false, "could not read reminders".clone()),
+    }
+    if rows.len() == 0 { return (true, "no active reminders".clone()) }
+    let out = ""
+    for r in rows {
+        if out.len() > 0 { out.push("\n") }
+        out.push(verity.core.reminders.format_reminder(r))
+    }
+    (true, owned(out))
+}
+
+fn list_bots() -> (bool, str) needs { sql.Db } {
+    let bots = match try verity.core.store.list_bots() {
+        .Ok(bs) => bs,
+        .Err(_) => return (false, "could not list bots".clone()),
+    }
+    if bots.len() == 0 { return (true, "no bots registered".clone()) }
+    let out = ""
+    for b in bots {
+        if out.len() > 0 { out.push("\n") }
+        let user = match b.username { .Some(u) => "@$u", .None => "" }
+        out.push("${b.name} $user")
+    }
+    (true, owned(out))
+}
+
+fn send_message(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = str_arg(args, "text")
+    if text.trim().len() == 0 { return (false, "text is required".clone()) }
+    let dest = target_arg(args, bound)
+    let bot = match try verity.core.store.get_bot(dest.clone()) {
+        .Ok(.Some(b)) => b,
+        _ => return (false, "no such bot: $dest".clone()),
+    }
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id ?? 0
+    if owner == 0 { return (false, "owner_id is not configured".clone()) }
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    let sent = try { verity.core.botapi.send_message(api, owner, text.clone(), Option.None)?; true } catch { _ => false }
+    if sent { (true, "sent via ${bot.name}") } else { (false, "Telegram send failed".clone()) }
+}
+
+fn ask(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let text = str_arg(args, "text")
+    if text.trim().len() == 0 { return (false, "text is required".clone()) }
+    let dest = target_arg(args, bound)
+    if dest.len() == 0 {
+        match try verity.core.store.primary_bot() {
+            .Ok(.Some(b)) => dest = owned(b.name),
+            _ => return (false, "no bot specified and no primary bot".clone()),
+        }
+    }
+    let cfg = verity.core.config.Config.load()
+    match verity.core.bridge.web_chat(cfg, dest.clone(), text) {
+        .Some(reply) => (true, reply),
+        .None => (false, "no reply from $dest".clone()),
+    }
+}
+
+fn call_tool(name: str, args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    match name {
+        "verity_remember" => remember(args, bound),
+        "verity_remind" => remind(args, bound),
+        "verity_remind_cancel" => remind_cancel(args, bound),
+        "verity_list_reminders" => list_reminders(args, bound),
+        "verity_list_bots" => list_bots(),
+        "verity_send_message" => send_message(args, bound),
+        "verity_ask" => ask(args, bound),
+        _ => (false, "unknown tool: $name"),
+    }
+}
+
+/// Handle one JSON-RPC (MCP) message. Returns the response line, or `None`
+/// for notifications that take no reply.
+pub fn handle(request: str, bound_bot: str) -> Option<str> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let trimmed = request.trim()
+    if trimmed.len() == 0 { return Option.None }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let id = match id_json(c) { .Some(v) => v, .None => return Option.None }
+    let method = str_field(c, "method") ?? ""
+    match method {
+        "initialize" => Option.Some(ok_response(id, initialize_result())),
+        "ping" => Option.Some(ok_response(id, "{}".clone())),
+        "tools/list" => Option.Some(ok_response(id, owned(TOOLS_JSON))),
+        "tools/call" => {
+            let params = match field(c, "params") {
+                .Some(p) => p,
+                .None => return Option.Some(error_response(id, -32602, "missing params")),
+            }
+            let name = str_field(params, "name") ?? ""
+            let args = match field(params, "arguments") {
+                .Some(a) => a,
+                .None => std.json.Cursor.new(std.bytes.of_str("{}")),
+            }
+            let outcome = call_tool(name, args, bound_bot)
+            Option.Some(ok_response(id, tool_result(outcome.0, outcome.1)))
+        }
+        _ => Option.Some(error_response(id, -32601, "method not found")),
+    }
+}
+
+fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let any = false
+    let running = true
+    while running {
+        let chunk = std.bytes.Bytes.with_capacity(1)
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut chunk, 1)? } catch { _ => 0 }
+        if n == 0 {
+            running = false
+        } else {
+            let v = std.bytes.Bytes.into_vec(move chunk)
+            if v.len() > 0 {
+                let c = v[0]
+                if c == 10 || c == 13 {
+                    running = false
+                } else {
+                    line.push_byte(c)
+                    any = true
+                }
+            }
+        }
+    }
+    if !any { return Option.None }
+    Option.Some(line.to_str() ?? "")
+}
+
+/// Serve MCP over stdin/stdout (newline-delimited JSON-RPC).
+pub fn serve_stdio(bound_bot: str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    while true {
+        let line = match read_stdin_line() { .Some(v) => v, .None => break }
+        match handle(line, bound_bot.clone()) {
+            .Some(response) => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${response}\n"))
+            }
+            .None => {}
+        }
+    }
+}
