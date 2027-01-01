@@ -1071,13 +1071,9 @@ pub fn intake_update(cfg: verity.core.config.Config, bot: verity.core.store.Bot,
     if trimmed == "/update" {
         let repo = verity.core.config.home()
         let bin_path = std.sys.Process.self_path() ?? ""
-        match verity.core.updater.update_once(repo, bin_path) {
-            .Some(version) => {
-                send_plain(api, chat_id, "Verity updated to $version")
-                verity.core.liveness.request_restart()
-            }
-            .None => send_plain(api, chat_id, "no update available (or it failed — see bridge logs)"),
-        }
+        let outcome = verity.core.updater.update_once(repo, bin_path)
+        send_plain(api, chat_id, outcome.message.clone())
+        if outcome.updated { verity.core.liveness.request_restart() }
         return Option.None
     }
     let _ = had_voice
@@ -1257,14 +1253,21 @@ fn update_loop(move stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { sql.Db
         waited = 0
         let repo = verity.core.config.home()
         let bin_path = std.sys.Process.self_path() ?? ""
-        match verity.core.updater.update_once(repo, bin_path) {
-            .Some(version) => {
-                let text = "Verity updated to $version"
-                log(text.clone())
-                notify_owner(text)
-                verity.core.liveness.request_restart()
+        let outcome = verity.core.updater.update_once(repo, bin_path)
+        if outcome.updated {
+            log(outcome.message.clone())
+            notify_owner(outcome.message.clone())
+            verity.core.liveness.request_restart()
+        } else if outcome.message.contains("failed") {
+            // Surface a broken update without repeating the same warning hourly.
+            let last = match try verity.core.store.kv_get("update:last_notice") {
+                .Ok(.Some(v)) => owned(v),
+                _ => owned(""),
             }
-            .None => {}
+            if last != outcome.message {
+                let _ = try { verity.core.store.kv_set("update:last_notice", outcome.message.clone())?; () } catch { _ => () }
+                notify_owner("update check: ${outcome.message}")
+            }
         }
     }
     std.sync.Shared.release_atomic(move stop)

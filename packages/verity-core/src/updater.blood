@@ -69,10 +69,39 @@ fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+pub struct UpdateOutcome {
+    pub updated: bool,
+    pub message: str,
+}
+
+fn err_detail(c: verity.core.exec.Captured) -> str {
+    let t = c.stderr.trim()
+    if t.len() == 0 { return owned("git exited ${c.code}") }
+    let tail = if t.len() > 300 { owned(t[t.len() - 300..t.len()]) } else { owned(t) }
+    first_line(tail)
+}
+
+fn recent_commits(repo: str, limit: u64) -> Vec<str> needs { std.sys.Process } {
+    let out = Vec.new<str>()
+    match git(repo, ["log", "--pretty=format:%s", "-n", "$limit"].to_vec()) {
+        .Some(c) => {
+            if c.ok {
+                for line in c.stdout.lines() {
+                    let t = line.trim()
+                    if t.len() > 0 { out.push(owned(t)) }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
 /// Rebuild the CLI binary in place. `bin_path` is the running executable; when
 /// empty, `build/verity` in the repo is built. The new binary is written next
 /// to the old one and renamed over it so the running process keeps its inode.
-pub fn rebuild(repo: str, bin_path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// `Ok(())` on success, `Err(detail)` with the compiler's last line otherwise.
+pub fn rebuild(repo: str, bin_path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let out = if bin_path.len() > 0 { "${bin_path}.new" } else { "${repo}/build/verity" }
     let cmd = std.sys.command(blood_bin())
     std.sys.arg(mut cmd, "build")
@@ -83,49 +112,67 @@ pub fn rebuild(repo: str, bin_path: str) -> bool needs { std.sys.Process, std.sy
     match verity.core.exec.capture(cmd) {
         .Some(c) => {
             if !c.ok {
-                log("rebuild failed: ${first_line(c.stderr)}")
-                return false
+                let detail = err_detail(c)
+                log("rebuild failed: $detail")
+                return .Err(detail)
             }
         }
         .None => {
             log("could not start the blood compiler")
-            return false
+            return .Err("could not start the blood compiler".clone())
         }
     }
     if bin_path.len() > 0 {
         if !verity.core.exec.run_ok("mv", ["-f", out.clone(), bin_path.clone()].to_vec()) {
             log("could not replace $bin_path")
-            return false
+            return .Err("could not replace $bin_path".clone())
         }
     }
-    true
+    .Ok(())
 }
 
 /// Ping the upstream project; fast-forward and rebuild when it has moved.
-/// Returns the new version label on success, `None` when already current.
-pub fn update_once(repo: str, bin_path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// The outcome carries a message that says exactly what happened.
+pub fn update_once(repo: str, bin_path: str) -> UpdateOutcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let here = version_label(repo)
     let up = upstream(repo)
-    if up.len() == 0 { return Option.None }
-    let fetched = match git(repo, ["fetch", "--quiet", "--prune", "origin"].to_vec()) {
-        .Some(c) => c.ok,
-        .None => false,
+    if up.len() == 0 {
+        return UpdateOutcome { updated: false, message: "update check failed: no upstream branch configured for this checkout".clone() }
     }
-    if !fetched {
-        log("fetch failed")
-        return Option.None
+    match git(repo, ["fetch", "--quiet", "--prune", "origin"].to_vec()) {
+        .Some(c) => {
+            if !c.ok {
+                return UpdateOutcome { updated: false, message: "update check failed — git fetch: ${err_detail(c)}" }
+            }
+        }
+        .None => return UpdateOutcome { updated: false, message: "update check failed — could not run git".clone() },
     }
     let behind = behind_count(repo, up.clone())
-    if behind == 0 { return Option.None }
-    let merged = match git(repo, ["merge", "--ff-only", up.clone()].to_vec()) {
-        .Some(c) => c.ok,
-        .None => false,
+    if behind == 0 {
+        return UpdateOutcome { updated: false, message: "already up to date — $here on $up".clone() }
     }
-    if !merged {
-        log("fast-forward to $up failed")
-        return Option.None
+    match git(repo, ["merge", "--ff-only", up.clone()].to_vec()) {
+        .Some(c) => {
+            if !c.ok {
+                return UpdateOutcome { updated: false, message: "origin has $behind new commit(s) but fast-forward failed: ${err_detail(c)}" }
+            }
+        }
+        .None => return UpdateOutcome { updated: false, message: "origin has $behind new commit(s) but git merge could not run".clone() },
     }
-    if !rebuild(repo, bin_path) { return Option.None }
-    let label = version_label(repo)
-    if label.len() == 0 { return Option.Some("latest".clone()) }
-    Option.Some(label)
+    let after = version_label(repo)
+    let commits = recent_commits(repo, behind)
+    match rebuild(repo, bin_path) {
+        .Ok(_) => {}
+        .Err(detail) => {
+            return UpdateOutcome { updated: false, message: "pulled $behind new commit(s) to $after but the rebuild failed: $detail" }
+        }
+    }
+    let msg = "Verity updated from $here to $after ($behind new commit(s))"
+    if commits.len() > 0 {
+        msg.push(":")
+        for c in commits {
+            msg.push("\n• ${c}")
+        }
+    }
+    UpdateOutcome { updated: true, message: owned(msg) }
 }
