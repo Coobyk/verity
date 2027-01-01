@@ -31,7 +31,6 @@ With `owner_id` unset nothing is accepted.
 - Fenced code blocks (``` or ~~~) are never interpreted.
 - Malformed markers are dropped silently.
 - `split` stays in the text and becomes bubble boundaries.
-- `silent` suppresses an empty reply.
 
 ## Reply formatting
 

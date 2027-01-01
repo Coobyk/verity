@@ -62,5 +62,5 @@ pub fn parse_webhook(body: str) -> Option<WebhookEvent> {
 }
 
 pub fn format_prompt(ev: WebhookEvent) -> str {
-    "A webhook event arrived from ${ev.source}:\n\n${ev.text}\n\nSummarize what happened and whether the owner needs to be told. Reply casually; use :::silent::: only if it truly needs no reaction."
+    "A webhook event arrived from ${ev.source}:\n\n${ev.text}\n\nThis is a background turn — your reply is not sent to the chat. If the owner needs to know, tell them with the verity_send_message tool in your own voice; otherwise do nothing."
 }

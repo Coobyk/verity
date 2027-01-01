@@ -116,11 +116,10 @@ test "history append, read and search" {
 }
 
 test "marker extraction ignores fenced code" {
-    let reply = "hello there\n```\n:::restart:::\n```\n:::remember mood = calm:::\n:::remind in 5m | stretch:::\n:::silent:::\nWorld"
+    let reply = "hello there\n```\n:::restart:::\n```\n:::remember mood = calm:::\n:::remind in 5m | stretch:::\nWorld"
     let (clean, markers) = verity.core.bridge.extract_markers(reply)
     assert markers.remember.len() == 1
     assert markers.remind.len() == 1
-    assert markers.silent
     assert markers.exit.is_none()
     assert !clean.contains(":::remember")
     assert clean.contains(":::restart:::")

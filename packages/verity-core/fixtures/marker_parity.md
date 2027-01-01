@@ -14,7 +14,7 @@ The executable form of this fixture lives in
 | reminders | `sure\n:::remind in 20m \| stretch:::\n:::remind tomorrow 09:00 \| standup:::` | clean `sure`; two reminder entries |
 | remind cancel | `gone\n:::remind_cancel 42:::` | clean `gone`; cancel `42` |
 | mcp link | `connect\n:::mcp_link:::\n:::mcp_link notion:::` | clean `connect`; link presets `[None, Some("notion")]` |
-| silent | `:::silent:::` | clean empty; silent true |
+| silent (retired) | `:::silent:::` | dropped like an unknown marker; clean empty |
 | split | `first\n:::split:::\nsecond` | clean unchanged; bubbles `["first", "second"]` |
 
 Fence protection cases (clean equals `trim(input)`, no exit marker):

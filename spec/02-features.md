@@ -14,7 +14,6 @@
 | Markers | `spawn label: task` | marker line | Up to 3 helpers, folded as `<details>` | P1 |
 | Markers | `mcp_link [preset]` | marker line | Send a private MCP connect link | P0 |
 | Markers | `split` | marker line | Split into separate bubbles | P0 |
-| Markers | `silent` | marker line | Suppress an empty proactive reply | P1 |
 | Markers | `backup` | marker line | Archive home and upload to owner | P1 |
 | Markers | `pfp [seed]` | marker line | Render avatar and `setProfilePhoto` | P2 |
 | Markers | `restart` / `shutdown` | marker line | Exit bridge; supervisor restarts on restart | P0 |

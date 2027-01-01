@@ -358,7 +358,7 @@ fn route(method: str, path: str, query: str, body: str, webhook_secret: str) -> 
                 if owner == 0 { return json_tuple(503, "{\"ok\": false, \"error\": \"owner_id not configured\"}".clone()) }
                 let prompt = verity.core.webhooks.format_prompt(ev)
                 let sessions = verity.core.acp.new_sessions()
-                let _ = verity.core.bridge.run_turn(mut sessions, cfg, bot, owner, prompt, Option.None, 0)
+                let _ = verity.core.bridge.run_turn(mut sessions, cfg, bot, owner, prompt, Option.None, 0, true)
                 verity.core.acp.drop_all(move sessions)
                 return json_tuple(200, "{\"ok\": true}".clone())
             }

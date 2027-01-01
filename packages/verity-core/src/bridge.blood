@@ -12,7 +12,6 @@ pub struct Markers {
     pub backup: bool,
     pub cmds: Vec<str>,
     pub exit: Option<str>,
-    pub silent: bool,
     pub remind: Vec<(str, str)>,
     pub remind_cancel: Vec<i64>,
     pub mcp_link: Vec<Option<str>>,
@@ -43,7 +42,6 @@ pub fn empty_markers() -> Markers {
         backup: false,
         cmds: Vec.new<str>(),
         exit: .None,
-        silent: false,
         remind: Vec.new<(str, str)>(),
         remind_cancel: Vec.new<i64>(),
         mcp_link: Vec.new<Option<str>>(),
@@ -122,7 +120,7 @@ fn marker_verb(inner: str) -> str {
 
 fn known_marker_verb(verb: str) -> bool {
     match verb {
-        "remember" | "tell" | "spawn" | "backup" | "clear" | "clearchat" | "reset" | "shutdown" | "restart" | "silent" | "remind" | "remind_cancel" | "mcp_link" | "pfp" | "bot_new" | "split" => true,
+        "remember" | "tell" | "spawn" | "backup" | "clear" | "clearchat" | "reset" | "shutdown" | "restart" | "remind" | "remind_cancel" | "mcp_link" | "pfp" | "bot_new" | "split" => true,
         _ => false,
     }
 }
@@ -217,7 +215,6 @@ pub fn extract_markers(reply: str) -> (str, Markers) {
                     "clear" | "clearchat" | "reset" => markers.cmds.push(owned(verb)),
                     "shutdown" => markers.exit = Option.Some("shutdown".clone()),
                     "restart" => markers.exit = Option.Some("restart".clone()),
-                    "silent" => markers.silent = true,
                     "remind" => {
                         let bar = try { rest_trim.find("|")? } catch { _ => rest_trim.len() }
                         if bar < rest_trim.len() {
@@ -640,9 +637,9 @@ fn store_history(bot: verity.core.store.Bot, text: str, reply: str) needs { std.
     }
 }
 
-pub fn run_turn(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, chat_id: i64, text: str, reply_to: Option<i64>, depth: u8) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+pub fn run_turn(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, chat_id: i64, text: str, reply_to: Option<i64>, depth: u8, proactive: bool) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
     let never_cancel = std.sync.Shared.new_atomic<bool>(false)
-    let out = run_turn_cancel(mut sessions, cfg, bot, chat_id, text, reply_to, depth, never_cancel)
+    let out = run_turn_cancel(mut sessions, cfg, bot, chat_id, text, reply_to, depth, proactive, never_cancel)
     std.sync.Shared.release_atomic(move never_cancel)
     out
 }
@@ -700,7 +697,7 @@ fn progress_loop(move api_cell: std.sync.Shared<std.sync.Mutex<verity.core.botap
 /// Run one turn, dropping the reply (and skipping all side effects) when
 /// `cancel` is raised while the agent is generating — the bot lane raises it
 /// when a newer owner message arrives so the burst can be coalesced.
-pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, chat_id: i64, text: str, reply_to: Option<i64>, depth: u8, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
+pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, chat_id: i64, text: str, reply_to: Option<i64>, depth: u8, proactive: bool, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
     let api = verity.core.botapi.api_for(bot.token.clone())
     let outcome = TurnOutcome { helpers: false, exit: Option.None }
     if depth == 0 { let _ = try verity.core.botapi.set_reaction(api, chat_id, reply_to ?? 0, "👀") }
@@ -860,13 +857,14 @@ pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.
         }
         std.sync.Shared.release_mutex(move hresults)
     }
-    // Reply content
+    // Reply content. Background turns (reminders, webhooks) never auto-send:
+    // the agent texts the owner through the verity_send_message MCP tool.
     let final_reply = reply
-    if final_reply.trim().len() == 0 && !markers.silent {
-        if notes.len() == 0 { final_reply = "Done.".clone() }
-        else { final_reply = std.text.join(notes, "\n") }
-    }
-    if !(markers.silent && final_reply.trim().len() == 0) {
+    if !proactive {
+        if final_reply.trim().len() == 0 {
+            if notes.len() == 0 { final_reply = "Done.".clone() }
+            else { final_reply = std.text.join(notes, "\n") }
+        }
         send_reply(api, chat_id, final_reply.clone(), reply_to)
     }
     // History
@@ -912,7 +910,7 @@ pub fn run_turn_cancel(mut sessions: verity.core.acp.Sessions, cfg: verity.core.
                 .Ok(.Some(target)) => {
                     if target.name != bot.name {
                         let prompt = "Message from teammate ${bot.name}: ${msg}"
-                        let _ = verity.core.bridge.run_turn(mut sessions, cfg, target.clone(), chat_id, prompt, Option.None, depth + 1)
+                        let _ = verity.core.bridge.run_turn(mut sessions, cfg, target.clone(), chat_id, prompt, Option.None, depth + 1, false)
                         send_plain(api, chat_id, "📨 handed off to *${target.name}* — they'll DM you back")
                     }
                 }
@@ -1078,7 +1076,7 @@ pub fn intake_update(cfg: verity.core.config.Config, bot: verity.core.store.Bot,
 /// anything that wants a single update handled in order (tests, one-shots).
 pub fn handle_update(mut sessions: verity.core.acp.Sessions, cfg: verity.core.config.Config, bot: verity.core.store.Bot, move update: verity.core.botapi.Update, owner: Option<i64>) -> TurnOutcome needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Net } {
     match intake_update(cfg, bot.clone(), move update, owner) {
-        .Some(pm) => run_turn(mut sessions, cfg, bot, pm.chat_id, pm.text, Option.Some(pm.message_id), 0),
+        .Some(pm) => run_turn(mut sessions, cfg, bot, pm.chat_id, pm.text, Option.Some(pm.message_id), 0, false),
         .None => TurnOutcome { helpers: false, exit: Option.None },
     }
 }
@@ -1086,7 +1084,8 @@ pub fn handle_update(mut sessions: verity.core.acp.Sessions, cfg: verity.core.co
 // --- Reminder firing ----------------------------------------------------
 
 // Due reminders are pulled into the bot's own lane in `worker_loop`, so they
-// run in the bot's persistent ACP session and can be answered silently.
+// run in the bot's persistent ACP session and (as a background turn) speak
+// only through the verity_send_message MCP tool.
 
 // --- Crash recovery -----------------------------------------------------
 
@@ -1105,7 +1104,7 @@ pub fn recover_pending(mut sessions: verity.core.acp.Sessions, cfg: verity.core.
         if parts.len() >= 4 {
             let chat_id = verity.core.timeutil.parse_num(parts.get_view(3) ?? "") ?? owner ?? 0
             if chat_id > 0 {
-                let _ = run_turn(mut sessions, cfg, bot.clone(), chat_id, text, Option.None, 0)
+                let _ = run_turn(mut sessions, cfg, bot.clone(), chat_id, text, Option.None, 0, false)
             }
         }
     }
@@ -1268,7 +1267,7 @@ fn worker_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord
         if due.len() > 0 {
             std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, ()>(coord, |mut st: verity.core.turn_coord.CoordState| {
                 for r in due {
-                    let prompt = "[Reminder due (#${r.id}): ${r.text}]\nText the owner naturally about this reminder (or run any requested task, delegating real work to the work-model subagents)."
+                    let prompt = "[Reminder due (#${r.id}): ${r.text}]\nThis is a background turn — your reply is not sent to the chat. Tell the owner with the verity_send_message tool in your own voice (or run any requested task first, delegating real work to the work-model subagents)."
                     verity.core.turn_coord.push(mut st, verity.core.turn_coord.PendingMsg { message_id: 0, chat_id: r.chat_id, text: prompt }, now_ms())
                 }
             })
@@ -1298,7 +1297,7 @@ fn worker_loop(move coord: std.sync.Shared<std.sync.Mutex<verity.core.turn_coord
         let chat_id = taken.2
         let text = taken.3
         let cfg = verity.core.config.Config.load()
-        let outcome = run_turn_cancel(mut sessions, cfg, bot.clone(), chat_id, text, Option.Some(mid), 0, cancel)
+        let outcome = run_turn_cancel(mut sessions, cfg, bot.clone(), chat_id, text, Option.Some(mid), 0, mid == 0, cancel)
         let cancelled = outcome.cancelled
         let exit = outcome.exit.clone()
         std.sync.Shared.with_mutex<verity.core.turn_coord.CoordState, ()>(coord, |mut st: verity.core.turn_coord.CoordState| {

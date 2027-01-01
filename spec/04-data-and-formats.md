@@ -44,7 +44,7 @@ clears a key when no value is given.
 
 A line is a marker when (outside fenced code blocks) it starts with `:::` and
 names a known verb: `remember`, `tell`, `spawn`, `backup`, `clear`,
-`clearchat`, `reset`, `shutdown`, `restart`, `silent`, `remind`,
+`clearchat`, `reset`, `shutdown`, `restart`, `remind`,
 `remind_cancel`, `mcp_link`, `bot_new`, `pfp`, `split`. A marker normally
 closes on the same line (`:::remember key = value:::`); wrapped lines are
 joined until the closing `:::`, and a marker that is never closed is collected

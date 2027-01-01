@@ -116,7 +116,6 @@ pub fn system_prompt(ctx: TurnContext) -> str {
     s.push("- `:::remind_cancel <id>:::` — cancel a reminder.\n")
     s.push("- `:::mcp_link:::` or `:::mcp_link <preset>:::` — send a private MCP connect link.\n")
     s.push("- `:::split:::` — split a casual reply into multiple short bubbles.\n")
-    s.push("- `:::silent:::` — stay silent when a proactive check does not need to bother the user.\n")
     s.push("- `:::backup:::` — archive ~/verity into this DM as a file.\n")
     s.push("- `:::restart:::` / `:::shutdown:::` — restart or stop the bridge after your reply posts.\n")
     s.push("- `:::clear:::` / `:::clearchat:::` / `:::reset:::` — destructive ops requiring a human quiz.\n")

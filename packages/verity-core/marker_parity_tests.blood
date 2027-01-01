@@ -123,10 +123,10 @@ test "marker parity: parses mcp link with and without preset" {
     assert opt_list_eq(m.mcp_link, expected)
 }
 
-test "marker parity: parses silent marker" {
+test "marker parity: the retired silent marker is dropped" {
     let (clean, m) = verity.core.bridge.extract_markers(":::silent:::")
     assert clean == ""
-    assert m.silent
+    assert m.exit.is_none()
 }
 
 test "marker parity: split marker survives extraction on its own line" {
