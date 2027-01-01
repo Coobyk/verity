@@ -174,6 +174,9 @@ test "verity mcp handshake and tool discovery" {
                 assert r.contains("verity_remember")
                 assert r.contains("verity_remind")
                 assert r.contains("verity_ask")
+                assert r.contains("verity_tell")
+                assert r.contains("verity_spawn")
+                assert r.contains("verity_backup")
             }
             .None => assert false,
         }

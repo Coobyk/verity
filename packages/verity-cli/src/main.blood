@@ -676,7 +676,7 @@ pub fn main() fails { std.sys.IoError, sql.Error } {
                 cmd_backup(verity.core.config.Config.load())
             }
         } else if cmd == "version" || cmd == "--version" || cmd == "-V" {
-            out("verity 0.1.0 (Blood rewrite)\n")
+            out("verity ${verity.core.config.VERSION} (Blood rewrite)\n")
         } else {
             usage()
         }

@@ -325,6 +325,43 @@ fn voice_transcript(api: verity.core.botapi.BotApi, msg: verity.core.botapi.Mess
     return text
 }
 
+fn media_dir(bot_name: str) -> str needs { std.sys.Env } {
+    "${verity.core.config.home()}/media/${bot_name}"
+}
+
+fn media_ext(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i = i - 1
+        if name.byte(i) == 46 {
+            let e = name[i + 1..name.len()]
+            if e.len() > 0 && e.len() < 8 { return owned(e) }
+            break
+        }
+    }
+    owned("bin")
+}
+
+/// Download an incoming attachment into `media/<bot>/<message id>.<ext>` and
+/// return the local path so the agent can open it.
+fn save_media(api: verity.core.botapi.BotApi, file_id: str, dir: str, mid: i64) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let file = match try verity.core.botapi.get_file(api, file_id) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let remote = file.file_path ?? return .None
+    let bytes = match try verity.core.botapi.download_file(api, remote.clone()) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; () } catch { _ => () }
+    let path = "${dir}/${mid}.${media_ext(remote.clone())}"
+    match try std.sys.Fs.write(path.clone(), bytes) {
+        .Ok(_) => Option.Some(path),
+        .Err(_) => Option.None,
+    }
+}
+
 fn owner_msg_ok(msg: verity.core.botapi.Message, owner: Option<i64>) -> bool {
     if owner is .None { return false }
     let o = owner ?? 0
@@ -976,10 +1013,20 @@ pub fn intake_update(cfg: verity.core.config.Config, bot: verity.core.store.Bot,
     }
     if msg.document is .Some(d) {
         let name = d.file_name ?? "file"
-        text = "[attached file: ${name}]\n\n${text}"
+        match save_media(api, d.file_id.clone(), media_dir(bot.name.clone()), mid) {
+            .Some(path) => { text = "[attached file: ${name} — saved to $path]\n\n${text}" }
+            .None => { text = "[attached file: ${name} — download failed]\n\n${text}" }
+        }
     }
-    if msg.photo is .Some(_) {
-        text = "[attached photo]\n\n${text}"
+    if msg.photo is .Some(photos) {
+        let photo_id = ""
+        for p in photos { photo_id = owned(p.file_id.clone()) }
+        if photo_id.len() > 0 {
+            match save_media(api, photo_id, media_dir(bot.name.clone()), mid) {
+                .Some(path) => { text = "[attached photo — saved to $path]\n\n${text}" }
+                .None => { text = "[attached photo — download failed]\n\n${text}" }
+            }
+        }
     }
     if text.trim().len() == 0 { return Option.None }
     // Hidden dev commands

@@ -1,6 +1,6 @@
 Package {
     name: "verity.cli"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "verity.cli.main"
     deps: [
         Dep { name: "verity.core", source: .Path { path: "../verity-core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env, .Db, .Tty] }

@@ -156,6 +156,8 @@ that need a bound bot), and `POST /api/webhook[/:bot]` (verified with
   pinned sherpa-onnx runtime plus int8 Whisper model (`tiny` default, `base`
   selectable) are downloaded once into `~/verity/models/voice`, mirroring the
   Rust installer.
+- Incoming photos and documents are downloaded into `media/<bot>/<message id>.<ext>`
+  and the local path is included in the prompt, so the agent can open them.
 - Slow turns (12s+) post one `⏳ working…` progress message, edit it every 20s
   with the elapsed count, and delete it when the reply lands.
 - Hourly self-update: every 3600s the bridge pings its git upstream, fast-

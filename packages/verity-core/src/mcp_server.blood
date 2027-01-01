@@ -76,11 +76,20 @@ const TOOLS_JSON: str = r#"{"tools":[
 {"name":"verity_list_reminders","description":"List the active reminders for a Verity.","inputSchema":{"type":"object","properties":{"bot":{"type":"string"}}}},
 {"name":"verity_list_bots","description":"List the Verity bots registered on this machine.","inputSchema":{"type":"object","properties":{}}},
 {"name":"verity_send_message","description":"Send a Telegram DM to the owner through a Verity bot (same as a bot's own reply, without a turn).","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"bot":{"type":"string","description":"Bot to send as; defaults to the bound bot."}},"required":["text"]}},
-{"name":"verity_ask","description":"Send a prompt to a Verity bot and return its reply (lets other agents talk to your Veritys).","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"bot":{"type":"string","description":"Which Verity to ask; defaults to the primary bot."}},"required":["text"]}}
+{"name":"verity_ask","description":"Send a prompt to a Verity bot and return its reply (lets other agents talk to your Veritys).","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"bot":{"type":"string","description":"Which Verity to ask; defaults to the primary bot."}},"required":["text"]}},
+{"name":"verity_tell","description":"Hand a message to a teammate bot and let them answer the owner (same as the :::tell marker).","inputSchema":{"type":"object","properties":{"bot":{"type":"string","description":"Teammate to hand off to."},"message":{"type":"string"}},"required":["bot","message"]}},
+{"name":"verity_spawn","description":"Run a short-lived helper on the work model and return its findings (same as the :::spawn marker).","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Short helper label."},"task":{"type":"string"}},"required":["task"]}},
+{"name":"verity_mcp_link","description":"Create a private MCP connect link (same as the :::mcp_link marker).","inputSchema":{"type":"object","properties":{"preset":{"type":"string","description":"Optional preset id, e.g. notion."}}}},
+{"name":"verity_backup","description":"Archive the Verity home and upload it to the owner DM (same as the :::backup marker).","inputSchema":{"type":"object","properties":{}}},
+{"name":"verity_clear","description":"Wipe the bound Verity's memory (same as the :::clear marker).","inputSchema":{"type":"object","properties":{"bot":{"type":"string"}}}},
+{"name":"verity_restart","description":"Restart the bridge (same as the :::restart marker).","inputSchema":{"type":"object","properties":{}}},
+{"name":"verity_shutdown","description":"Stop the bridge (same as the :::shutdown marker).","inputSchema":{"type":"object","properties":{}}},
+{"name":"verity_pfp","description":"Regenerate the bot avatar (same as the :::pfp marker).","inputSchema":{"type":"object","properties":{"seed":{"type":"string","description":"Optional numeric seed."}}}},
+{"name":"verity_bot_new","description":"Register a new teammate bot (same as the :::bot_new marker).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"token":{"type":"string"},"instructions":{"type":"string"},"provider":{"type":"string"}},"required":["name","token","instructions"]}}
 ]}"#
 
 fn initialize_result() -> str {
-    "{\"protocolVersion\":\"$PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"verity\",\"version\":\"0.1.0\"}}"
+    "{\"protocolVersion\":\"$PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"verity\",\"version\":\"${verity.core.config.VERSION}\"}}"
 }
 
 fn remember(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db } {
@@ -179,6 +188,155 @@ fn ask(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Cl
     }
 }
 
+fn tell(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let dest = str_arg(args, "bot")
+    let message = str_arg(args, "message")
+    if dest.len() == 0 || message.len() == 0 { return (false, "bot and message are required".clone()) }
+    if dest == bound { return (false, "cannot hand off to yourself".clone()) }
+    let target = match try verity.core.store.get_bot(dest.clone()) {
+        .Ok(.Some(b)) => b,
+        _ => return (false, "no such bot: $dest".clone()),
+    }
+    let cfg = verity.core.config.Config.load()
+    let owner = cfg.owner_id ?? 0
+    let prompt = "Message from teammate ${bound}: ${message}"
+    match verity.core.bridge.web_chat(cfg, dest.clone(), prompt) {
+        .Some(reply) => {
+            if owner != 0 {
+                let api = verity.core.botapi.api_for(target.token.clone())
+                let _ = try verity.core.botapi.send_message(api, owner, reply.clone(), Option.None)
+            }
+            (true, "handed off to ${target.name}: ${reply}")
+        }
+        .None => (false, "no reply from $dest".clone()),
+    }
+}
+
+fn spawn(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let label = str_arg(args, "label")
+    let task = str_arg(args, "task")
+    if task.trim().len() == 0 { return (false, "task is required".clone()) }
+    let bot = match try verity.core.store.get_bot(bound.clone()) {
+        .Ok(.Some(b)) => b,
+        _ => return (false, "no bound bot".clone()),
+    }
+    let cfg = verity.core.config.Config.load()
+    let hctx = verity.core.harness.TurnContext {
+        bot_name: "${bot.name}·${label}",
+        instructions: "You are a short-lived helper. Do the task, report findings tersely.".clone(),
+        memory: Vec.new<(str, str)>(),
+        history: Vec.new<(str, str)>(),
+        peers: Vec.new<str>(),
+        first_contact: false,
+        cwd: verity.core.config.bot_dir(bot.name.clone()),
+        model: Option.Some(cfg.work_model()),
+        mcp_servers: verity.core.mcp.acp_servers_for_bot(bot.name.clone()),
+        history_summary: Option.None,
+        repo_dir: verity.core.config.home(),
+    }
+    let provider = verity.core.harness.parse_provider(bot.provider.clone(), cfg.pi_bin)
+    let key = verity.core.harness.session_key(bot.provider.clone(), "helper")
+    let sessions = verity.core.acp.new_sessions()
+    let hcancel = std.sync.Shared.new_atomic<bool>(false)
+    let run: Result<verity.core.harness.TurnOutput, verity.core.harness.TurnError> = try {
+        .Ok(verity.core.harness.run(mut sessions, key, provider, hctx, task, hcancel)?)
+    } catch { e => .Err(e) }
+    verity.core.acp.drop_all(move sessions)
+    std.sync.Shared.release_atomic(move hcancel)
+    match run {
+        .Ok(out) => (true, out.reply.trim().clone()),
+        .Err(_) => (false, "helper failed".clone()),
+    }
+}
+
+fn mcp_link(args: std.json.Cursor) -> (bool, str) needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let preset = str_arg(args, "preset")
+    let preset_opt: Option<str> = if preset.trim().len() > 0 { Option.Some(preset.trim().clone()) } else { Option.None }
+    let cfg = verity.core.config.Config.load()
+    let base: Option<str> = if cfg.public_url is .Some(u) { Option.Some(owned(u)) }
+        else if cfg.api_bind is .Some(b) { Option.Some("http://${b}") }
+        else if cfg.web_bind is .Some(w) { Option.Some("http://${w}") }
+        else { Option.None }
+    match base {
+        .Some(url) => (true, verity.core.mcp.connect_url(url, preset_opt)),
+        .None => (false, "connect links need public_url or api_bind in settings".clone()),
+    }
+}
+
+fn backup(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = bound
+    let cfg = verity.core.config.Config.load()
+    let up = verity.core.backup.upload_to_owner(cfg)
+    if up.ok { (true, "backed up ${up.note}") } else { (false, "backup failed: ${up.note}") }
+}
+
+fn clear(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db } {
+    let target = target_arg(args, bound)
+    if target.len() == 0 { return (false, "no bot specified".clone()) }
+    let wiped = try { verity.core.store.clear_memory(target.clone())?; true } catch { _ => false }
+    if wiped { (true, "memory wiped for $target") } else { (false, "could not wipe memory".clone()) }
+}
+
+fn restart(args: std.json.Cursor, bound: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = args
+    let _ = bound
+    verity.core.liveness.request_restart()
+    (true, "restart requested".clone())
+}
+
+fn shutdown(args: std.json.Cursor, bound: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = args
+    let _ = bound
+    verity.core.liveness.set_asleep("shutdown")
+    (true, "shutdown requested".clone())
+}
+
+fn pfp(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let target = target_arg(args, bound)
+    let bot = match try verity.core.store.get_bot(target.clone()) {
+        .Ok(.Some(b)) => b,
+        _ => return (false, "no such bot: $target".clone()),
+    }
+    let seed_text = str_arg(args, "seed")
+    let seed: u64 = match verity.core.timeutil.parse_num(seed_text) {
+        .Some(n) => n.to_u64(),
+        .None => 0,
+    }
+    let actual = if seed == 0 { verity.core.store.now_secs().to_u64() * 1_000_000_007 } else { seed }
+    let png = verity.core.pfp.render(actual, 256)
+    let api = verity.core.botapi.api_for(bot.token.clone())
+    let ok = try { verity.core.botapi.set_profile_photo(api, png)?; true } catch { _ => false }
+    if ok { (true, "new face — seed $actual".clone()) } else { (false, "pfp upload failed".clone()) }
+}
+
+fn bot_new(args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Env, std.sys.Fs } {
+    let name = str_arg(args, "name")
+    let token = str_arg(args, "token")
+    let instructions = str_arg(args, "instructions")
+    let provider = str_arg(args, "provider")
+    if name.len() == 0 || token.len() == 0 { return (false, "name and token are required".clone()) }
+    let api = verity.core.botapi.api_for(token.clone())
+    let username = match try verity.core.botapi.get_me(api) {
+        .Ok(me) => me.username,
+        .Err(_) => return (false, "invalid bot token".clone()),
+    }
+    let default_provider = match try verity.core.store.get_bot(bound) {
+        .Ok(.Some(b)) => owned(b.provider),
+        _ => owned("acp:agentastic acp"),
+    }
+    let bot = verity.core.store.Bot {
+        name: name.clone(),
+        token: token.clone(),
+        username,
+        instructions,
+        provider: if provider.trim().len() > 0 { provider } else { default_provider },
+        model: Option.None,
+        greeting: Option.None,
+    }
+    let added = try { verity.core.store.add_bot(bot)?; true } catch { _ => false }
+    if added { (true, "registered $name".clone()) } else { (false, "could not register $name".clone()) }
+}
+
 fn call_tool(name: str, args: std.json.Cursor, bound: str) -> (bool, str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net } {
     match name {
         "verity_remember" => remember(args, bound),
@@ -188,6 +346,15 @@ fn call_tool(name: str, args: std.json.Cursor, bound: str) -> (bool, str) needs 
         "verity_list_bots" => list_bots(),
         "verity_send_message" => send_message(args, bound),
         "verity_ask" => ask(args, bound),
+        "verity_tell" => tell(args, bound),
+        "verity_spawn" => spawn(args, bound),
+        "verity_mcp_link" => mcp_link(args),
+        "verity_backup" => backup(args, bound),
+        "verity_clear" => clear(args, bound),
+        "verity_restart" => restart(args, bound),
+        "verity_shutdown" => shutdown(args, bound),
+        "verity_pfp" => pfp(args, bound),
+        "verity_bot_new" => bot_new(args, bound),
         _ => (false, "unknown tool: $name"),
     }
 }

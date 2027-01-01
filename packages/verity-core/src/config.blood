@@ -1,5 +1,6 @@
 namespace verity.core.config
 
+pub const VERSION: str = "0.2.0"
 pub const DEFAULT_WORK_MODEL: str = "agentastic:code-free-high"
 pub const DEFAULT_CHAT_MODEL: str = "agentastic:code-free-low"
 pub const DEFAULT_STREAM_REPLIES: str = "rich_draft"
