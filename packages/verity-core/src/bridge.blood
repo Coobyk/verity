@@ -1068,6 +1068,18 @@ pub fn intake_update(cfg: verity.core.config.Config, bot: verity.core.store.Bot,
         send_plain(api, chat_id, note)
         return Option.None
     }
+    if trimmed == "/update" {
+        let repo = verity.core.config.home()
+        let bin_path = std.sys.Process.self_path() ?? ""
+        match verity.core.updater.update_once(repo, bin_path) {
+            .Some(version) => {
+                send_plain(api, chat_id, "Verity updated to $version")
+                verity.core.liveness.request_restart()
+            }
+            .None => send_plain(api, chat_id, "no update available (or it failed — see bridge logs)"),
+        }
+        return Option.None
+    }
     let _ = had_voice
     Option.Some(verity.core.turn_coord.PendingMsg { message_id: mid, chat_id: chat_id, text: text })
 }

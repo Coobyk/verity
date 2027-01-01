@@ -5,7 +5,7 @@
 | Bridge | Polling | Bot API `getUpdates` per bot lane | Owner DMs only; offset advanced; 409 backoff | P0 |
 | Bridge | Burst coalescing | Owner messages | 0s for a single message; 5s quiet window after an interrupt; 10s while owner typing (needs MTProto) | P0 |
 | Bridge | Pending-turn recovery | sqlite `pending:` kv | Re-run leftovers on boot, drop the record on success | P0 |
-| Bridge | Hidden commands | `/settings`, `/set k v`, `/clear`, `/reset`, `/backup` | Inline handling, no visible slash menu | P0 |
+| Bridge | Hidden commands | `/settings`, `/set k v`, `/clear`, `/reset`, `/backup`, `/update` | Inline handling, no visible slash menu | P0 |
 | Bridge | Reactions | work lane | 👀 while generating, ✅ when helpers spawned, ⚠️ on failure | P1 |
 | Bridge | Progress message | slow turns | After 12s a `⏳ working…` message, edited every 20s, deleted on reply | P1 |
 | Markers | `remember k = v` | marker line | Persist memory | P0 |

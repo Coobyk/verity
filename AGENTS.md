@@ -67,7 +67,7 @@ Tailscale-gated web surface replaces them. See `README.md`, `PARITY.md`,
   DM into a raw coding transcript.
 - **Zero visible slash commands.** Bots call `deleteMyCommands` on boot;
   only hidden dev commands exist (`/reset`, `/clear`, `/backup`,
-  `/settings`, `/set`). Never tell the owner to type commands when a
+  `/settings`, `/set`, `/update`). Never tell the owner to type commands when a
   natural chat interaction can handle it.
 - **Markdown history.** `bots/<slug>/history/` holds `latest.md`, daily
   files at `YYYY/MM/YYYY-MM-DD.md`, weekly summaries at
